@@ -401,6 +401,12 @@ class DevTruthTests(unittest.TestCase):
                 st, data = call("/api/models")
                 self.assertEqual(st, 200)
                 self.assertIn("fake", [m["name"] for m in data["models"]])
+                # /api/prove executes code: refused without the header, and the command can never come from the request
+                self.assertEqual(call("/api/prove", json.dumps({"branch": "feature/w"}).encode())[0], 403)
+                st, data = call("/api/prove", json.dumps({"branch": "feature/w", "cmd": "touch /tmp/x"}).encode(),
+                                {"X-Devtruth": "1"})
+                self.assertEqual(st, 400)  # no prove_cmd in the project config
+                self.assertIn("prove_cmd", data["error"])
                 st, data = call("/api/evidence?branch=feature/w")
                 self.assertEqual(st, 200)
                 self.assertIn("FACTS", data["text"])
@@ -587,6 +593,57 @@ class DevTruthTests(unittest.TestCase):
             self.assertEqual(item["test_claim_check"]["verdict"], "CONTRADICTED")
             self.assertEqual(item["state"], "NEEDS_ATTENTION")
             self.assertIn("Claim check, tests (CONTRADICTED)", build_evidence(repo, "feature/c"))
+
+
+    def test_prove_compares_base_and_head_per_test(self) -> None:
+        from devtruth.prove import compare_cases, prove, read_proof
+        self.assertEqual(
+            compare_cases({"a": "fail", "b": "pass", "c": "fail", "d": "pass"},
+                          {"a": "pass", "b": "fail", "c": "fail", "e": "pass", "f": "fail"}),
+            {"fixed": ["a"], "broken": ["b"], "still_failing": ["c"], "new_passing": ["e"], "new_failing": ["f"],
+             "removed": ["d"]},
+        )
+        runner = (
+            "import sys, pathlib\n"
+            "import importlib.util\n"
+            "spec = importlib.util.spec_from_file_location('calc', 'calc.py')\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "ok = m.add(2, 3) == 5\n"
+            "body = '<failure/>' if not ok else ''\n"
+            "pathlib.Path(sys.argv[1]).write_text('<testsuite><testcase classname=\"calc\" name=\"test_add\">' + body + '</testcase></testsuite>')\n"
+            "sys.exit(0 if ok else 1)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as proofs:
+            os.environ["DEVTRUTH_PROOF_DIR"] = proofs
+            try:
+                repo = _init_repo(Path(tmp))
+                (repo / "run_tests.py").write_text(runner)
+                (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+                (repo / ".devtruth").mkdir()
+                (repo / ".devtruth" / "config.json").write_text(json.dumps({"prove_cmd": "python3 run_tests.py {junit}"}))
+                _git(repo, "add", "-A")
+                _git(repo, "commit", "-m", "Add calc with a bug")
+                _git(repo, "checkout", "-b", "feature/fix")
+                (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+                (repo / "dirty.txt").write_text("not committed")
+                _git(repo, "add", "calc.py")
+                _git(repo, "commit", "-m", "Fix add")
+                with self.assertRaises(ValueError):
+                    prove(repo, "feature/fix", cmd="python3 run_tests.py")  # no {junit} placeholder
+                proof = prove(repo, "feature/fix")
+                self.assertEqual(proof["counts"]["fixed"], 1)
+                self.assertEqual(proof["counts"]["broken"], 0)
+                self.assertEqual((proof["base"]["failed"], proof["head"]["failed"]), (1, 0))
+                self.assertFalse(proof["isolated"])
+                self.assertEqual(read_proof(repo, "feature/fix")["head_sha"], proof["head_sha"])
+                self.assertEqual(set(_git(repo, "status", "--short").splitlines()), {"?? dirty.txt"})  # repo untouched
+                self.assertEqual(len(_git(repo, "worktree", "list").splitlines()), 1)  # no temporary worktrees left
+                item = collect_work_items(repo, branches=["feature/fix"])["items"][0]
+                self.assertEqual(item["proof"]["counts"]["fixed"], 1)
+                self.assertIn("Proof run", build_evidence(repo, "feature/fix"))
+                self.assertEqual(sorted(p.name for p in repo.glob("*.xml")), [])  # nothing written into the repo
+            finally:
+                os.environ.pop("DEVTRUTH_PROOF_DIR", None)
 
 
 if __name__ == "__main__":

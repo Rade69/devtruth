@@ -27,6 +27,7 @@ from devtruth.git_truth import (
 from devtruth.herdr import assign_to_worktrees, live_terminals
 from devtruth.config import ProjectConfig, load_config
 from devtruth.report_audit import extract_claimed_commits, extract_claimed_paths
+from devtruth.prove import read_proof
 from devtruth.test_evidence import collect_test_evidence, extract_test_claims, judge_test_claims
 from devtruth.verify_stamp import read_verify_stamp
 
@@ -563,6 +564,18 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
     elif tc.get("verdict") == "SUPPORTED":
         facts.append("the test claim in the report matches the trace")
 
+    pf = item.get("proof")
+    if pf and not git["dirty_count"]:
+        c = pf["counts"]
+        facts.append(f"proof run at this commit: {c['fixed']} test(s) fixed (failed at base, pass now), "
+                     f"{c['new_passing']} new passing")
+        if c["broken"]:
+            issues.append(f"{c['broken']} test(s) BROKEN by the change (passed at the base, fail now)")
+        if pf["head"]["failed"]:
+            issues.append(f"{pf['head']['failed']} test(s) still failing at the head")
+    elif pf:
+        issues.append("a proof exists for this commit, but there are uncommitted changes after it")
+
     vf = verify["freshness"]
     if vf == "FRESH_PASS":
         facts.append("verify PASS (fresh)")
@@ -853,6 +866,19 @@ def collect_work_items(
                 item["git"].get("dirty_sample") or [], cfg.test_markers, cfg.test_result_globs,
             )
         )
+        proof = None if item["git"].get("long_lived") or item["git"].get("merged") else read_proof(resolved, item["branch"])
+        item["proof"] = proof
+        if proof and not item["git"]["dirty_count"]:
+            hd = proof["head"]
+            src = {
+                "kind": "proof", "path": f"devtruth prove @ {proof['head_sha'][:8]}", "age_seconds": 0,
+                "after_last_change": True, "total": hd["tests"], "failed": hd["failed"], "skipped": 0,
+                "unit": "tests", "unknown_total": hd["tests"] == 0, "changed_tests_covered": 0, "changed_tests_total": 0,
+            }
+            ev = item["test_evidence"]
+            ev["sources"] = [src] + ev.get("sources", [])
+            ev["level"] = "FRESH_FAIL" if hd["failed"] or proof["counts"]["broken"] else "FRESH_PASS"
+            ev["reason"] = "devtruth prove ran the tests at the base and at this exact commit."
         item["test_claim_check"] = judge_test_claims(
             (item.get("report") or {}).get("test_claims"), item["test_evidence"]
         )

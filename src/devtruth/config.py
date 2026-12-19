@@ -23,6 +23,7 @@ _KNOWN_KEYS = {
     "test_markers", "rule_files", "rule_sections", "verify_cmd", "require_work_status",
     "risk_files_threshold", "risk_paths", "review_chain", "summary_language",
     "branch_hint_words", "review_words", "test_result_globs", "test_claim_patterns",
+    "prove_cmd", "prove_link", "prove_timeout", "prove_overlay_tests",
 }
 
 
@@ -44,6 +45,10 @@ class ProjectConfig:
     summary_language: str = "English"
     test_result_globs: list[str] = field(default_factory=list)
     test_claim_patterns: list[str] = field(default_factory=list)
+    prove_cmd: str | None = None
+    prove_link: list[str] = field(default_factory=list)
+    prove_timeout: int = 1800
+    prove_overlay_tests: bool = True
     branch_hint_words: list[str] = field(default_factory=lambda: ["Branch"])
     review_words: list[str] = field(default_factory=lambda: ["review"])
     source: str = "default"
@@ -159,6 +164,17 @@ def detect_config(repo: Path) -> tuple[dict[str, Any], list[str]]:
     if not rules:
         notes.append("no CLAUDE.md/AGENTS.md; the summary will not include project rules.")
 
+    if (repo / "vendor" / "bin" / "pest").is_file() or (repo / "artisan").is_file():
+        cfg["prove_cmd"] = "php ./vendor/bin/pest --log-junit {junit}"
+        cfg["prove_link"] = ["vendor", "node_modules"]
+        notes.append("`prove_cmd` is a guess (Pest); check it and `prove_link` (dependency folders linked into the clean copies).")
+    elif (repo / "pyproject.toml").is_file():
+        cfg["prove_cmd"] = "python3 -m pytest -q --junitxml={junit}"
+        notes.append("`prove_cmd` is a guess (pytest); check it and add `prove_link` if tests need installed dependencies.")
+    elif (repo / "package.json").is_file():
+        cfg["prove_cmd"] = "npx vitest run --reporter=junit --outputFile={junit}"
+        cfg["prove_link"] = ["node_modules"]
+        notes.append("`prove_cmd` is a guess (Vitest); check it. Jest users: `npx jest --reporters=jest-junit` with JEST_JUNIT_OUTPUT_FILE.")
     for cmd_file, cmd in (("artisan", "php artisan test"), ("pyproject.toml", "pytest -q"), ("package.json", "npm test"),
                           ("composer.json", "composer test"), ("Cargo.toml", "cargo test"), ("go.mod", "go test ./...")):
         if (repo / cmd_file).is_file():

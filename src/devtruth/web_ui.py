@@ -374,7 +374,20 @@ HTML_PAGE = """<!doctype html>
       const branch = box.dataset.branch;
       const out = box.querySelector('[data-role="out"]');
       try {
-        if (btn.dataset.act === "package") {
+        if (btn.dataset.act === "prove") {
+          if (!confirm("This EXECUTES the project's test command twice (branch base and head) on this machine, not isolated. Continue?")) return;
+          btn.disabled = true;
+          out.innerHTML = `<div class="muted">Running the tests at the base and at the head… this can take minutes.</div>`;
+          const d = await api("/api/prove", {
+            method: "POST",
+            headers: {"Content-Type": "application/json", "X-Devtruth": "1"},
+            body: JSON.stringify({branch}),
+          });
+          const p = d.proof, c = p.counts;
+          summaries[branch] = `<div class="sum-out"><b>Proof</b> (not isolated): base ${esc(p.base_sha.slice(0, 8))} had ${p.base.tests} tests / ${p.base.failed} failed; head ${esc(p.head_sha.slice(0, 8))} has ${p.head.tests} tests / ${p.head.failed} failed.\\n`
+            + `Fixed (failed before, pass now): ${c.fixed} · Broken (passed before, fail now): ${c.broken} · Still failing: ${c.still_failing} · New passing: ${c.new_passing} · New failing: ${c.new_failing}`
+            + (p.notes.length ? "\\n! " + p.notes.map(esc).join("\\n! ") : "") + `</div>`;
+        } else if (btn.dataset.act === "package") {
           out.innerHTML = `<div class="muted">Loading the packet…</div>`;
           const d = await api("/api/evidence?branch=" + encodeURIComponent(branch));
           summaries[branch] = `<div class="muted">Evidence packet (${d.chars} characters)</div><div class="sum-out">${esc(d.text)}</div>`;
@@ -490,6 +503,7 @@ HTML_PAGE = """<!doctype html>
               <select data-role="model">${modelOpts}</select>
               <button class="btn-primary" data-act="summarize">Summary via model</button>
               <button data-act="package">Show evidence packet</button>
+              <button data-act="prove" title="Runs the project's test command at the base and at the head of this branch">Prove (runs tests twice)</button>
               <span class="muted">The packet (task + report + facts) goes only to the local program you chose, and only when you click.</span>
             </div>
             <div data-role="out">${summaryHtml(it.branch)}</div>
@@ -569,8 +583,23 @@ def make_handler(repo_path: Path) -> type[BaseHTTPRequestHandler]:
             if self.headers.get("X-Devtruth") != "1" or self.headers.get("Origin") not in (None, f"http://{self.headers.get('Host')}"):
                 self._send_json({"ok": False, "error": "Request rejected (origin check)."}, status=HTTPStatus.FORBIDDEN)
                 return
-            if parsed.path != "/api/summarize":
+            if parsed.path not in ("/api/summarize", "/api/prove"):
                 self._send_json({"ok": False, "error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            if parsed.path == "/api/prove":
+                # Executes the project's test command, so the command comes ONLY from the project config, never from the request.
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    branch = str(json.loads(self.rfile.read(min(length, 10_000)) or b"{}")["branch"])
+                except (ValueError, KeyError, TypeError):
+                    self._send_json({"ok": False, "error": "Expected: {branch}."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                from devtruth.prove import prove
+
+                try:
+                    self._send_json({"ok": True, "proof": prove(resolved_repo, branch)})
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)

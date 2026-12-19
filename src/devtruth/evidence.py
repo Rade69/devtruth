@@ -193,6 +193,14 @@ def build_evidence(
     else:
         fact(f"No trace of an executed test run was found ({te.get('reason', 'no worktree')}).")
 
+    pf = item.get("proof")
+    if pf:
+        c = pf["counts"]
+        fact(f"Proof run (`{pf['command']}`, not isolated) on base {pf['base_sha'][:8]} and head {pf['head_sha'][:8]}: "
+             f"{c['fixed']} test(s) fixed, {c['broken']} broken, {c['still_failing']} still failing, "
+             f"{c['new_passing']} new passing, {c['new_failing']} new failing, {c['removed']} removed. "
+             f"Base: {pf['base']['tests']} tests / {pf['base']['failed']} failed; head: {pf['head']['tests']} tests / "
+             f"{pf['head']['failed']} failed." + (" Notes: " + " ".join(pf["notes"]) if pf["notes"] else ""))
     tc = item.get("test_claim_check") or {}
     if tc.get("verdict") not in (None, "NO_CLAIM"):
         fact(f"Claim check, tests ({tc['verdict']}): {tc['detail']}")

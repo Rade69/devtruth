@@ -67,6 +67,34 @@ If a report says "all tests pass" or "12 passed", `devtruth` compares that sente
 `COUNT_DIFFERS` (a different number of tests) or `UNPROVEN` (no trace at all). `CONTRADICTED` and `STALE_EVIDENCE` change the card
 state; `UNPROVEN` is shown as a note because many projects leave no trace yet. For other languages add regexes with `test_claim_patterns`.
 
+## Proof by comparison: `devtruth prove`
+
+A trace says tests ran. It does not say the tests were any good. `devtruth prove <branch>` runs the project's test command twice,
+once at the branch **base** and once at its **head**, and compares test by test:
+
+- **fixed**: failed at the base, passes now (the test really caught the problem);
+- **broken**: passed at the base, fails now (a regression);
+- still failing, new passing, new failing, removed.
+
+Test files the branch added or changed are copied onto the base, so a brand new test is judged against the old code
+(`prove_overlay_tests`, on by default). Both states are exported with `git archive` into temporary folders, so your repository,
+index and worktrees are not touched; uncommitted changes are not included (it says so).
+
+Setup in `.devtruth/config.json` (`devtruth init` proposes a guess):
+
+```json
+{ "prove_cmd": "php ./vendor/bin/pest --log-junit {junit}", "prove_link": ["vendor"], "prove_timeout": 1800 }
+```
+
+`{junit}` is where the test command must write JUnit XML. `prove_link` lists dependency folders that are linked (or, for a Composer
+`vendor/`, copied copy-on-write) into the temporary copies. For a single run on selected tests pass `--cmd`, e.g.
+`devtruth prove feature/x --cmd "php ./vendor/bin/pest --log-junit {junit} tests/Feature/FooTest.php"`.
+
+**This executes code.** It runs only on request (`devtruth prove`, or the "Prove" button after a confirmation), the command comes
+from the project config or your own CLI argument and never from the web page, and there is **no sandbox**: the code runs on your machine with
+your rights, with network access, exactly as when you run the tests yourself. The result says `isolated: false`. A passing proof is
+only as good as the tests: it shows these tests, in this environment, not that the change is correct.
+
 ## Commands
 
 | command | what it does |
@@ -79,6 +107,7 @@ state; `UNPROVEN` is shown as a note because many projects leave no trace yet. F
 | `devtruth summarize <branch> --model claude` | summary via the chosen model + mechanical check |
 | `devtruth models` | models that `summarize` can call |
 | `devtruth init [--write] [--suggest]` | propose (or write) the project configuration |
+| `devtruth prove <branch>` | run the tests at the base and the head of a branch and compare them (executes code) |
 | `devtruth verify --cmd "..."` | optional: run a command and record a stamp for exactly this code state |
 
 All commands accept `--repo <path>` (default: the current folder).
@@ -101,6 +130,7 @@ All commands accept `--repo <path>` (default: the current folder).
 | `review_words` | words in a file name that mark a review report (default: `["review"]`) |
 | `test_claim_patterns` | extra regexes (e.g. in your language) that count as "tests passed" in a report |
 | `test_result_globs` | extra JUnit XML locations to read as test traces |
+| `prove_cmd`, `prove_link`, `prove_timeout`, `prove_overlay_tests` | settings for `devtruth prove` (see above) |
 | `test_markers`, `pr_draft_prefix`, `verify_cmd` | test detection, PR draft file prefix, command for the stamp |
 
 For a team that writes in another language, set for example `"summary_language": "German"`, `"branch_hint_words": ["Zweig", "Branch"]`,

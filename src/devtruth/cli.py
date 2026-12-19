@@ -345,6 +345,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--dry-run", action="store_true", help="Do not call the model; print the command and the packet size.")
     p_sum.add_argument("--json", action="store_true", help="Print strict JSON.")
 
+    p_prove = sub.add_parser(
+        "prove", help="Run the tests at the branch base and head, then compare per test (executes code!)."
+    )
+    p_prove.add_argument("branch", help="Name of the local branch.")
+    p_prove.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_prove.add_argument("--cmd", default=None, help="Test command containing {junit}; default: prove_cmd from the config.")
+    p_prove.add_argument("--timeout", type=int, default=None, help="Timeout per run in seconds (default: prove_timeout).")
+    p_prove.add_argument("--yes", action="store_true", help="Do not ask for confirmation.")
+    p_prove.add_argument("--json", action="store_true", help="Print strict JSON.")
+
     p_models = sub.add_parser("models", help="List the models that `summarize` can call.")
     p_models.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
 
@@ -426,6 +436,44 @@ def main(argv: list[str] | None = None) -> int:
             target.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             print(f"Written: {target}", file=sys.stderr)
         return 0
+
+    if args.command == "prove":
+        from devtruth.config import load_config
+        from devtruth.prove import prove
+
+        try:
+            command = args.cmd or load_config(repo).prove_cmd
+            if not args.yes:
+                print(f"This will EXECUTE the test command twice (base and head of `{args.branch}`), not isolated:\n"
+                      f"  {command}")
+                if input("Continue? [y/N] ").strip().lower() not in ("y", "yes"):
+                    print("Cancelled.")
+                    return 1
+            proof = prove(repo, args.branch, cmd=args.cmd, timeout=args.timeout)
+        except (ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(proof, indent=2, ensure_ascii=False))
+        else:
+            c = proof["counts"]
+            print(f"PROOF for {proof['branch']}: base {proof['base_sha'][:8]} ({proof['base']['tests']} tests, "
+                  f"{proof['base']['failed']} failed, {proof['base']['seconds']}s) -> head {proof['head_sha'][:8]} "
+                  f"({proof['head']['tests']} tests, {proof['head']['failed']} failed, {proof['head']['seconds']}s)")
+            print(f"  fixed (failed at base, pass now): {c['fixed']}   broken (passed at base, fail now): {c['broken']}")
+            print(f"  still failing: {c['still_failing']}   new passing: {c['new_passing']}   new failing: {c['new_failing']}   removed: {c['removed']}")
+            for key in ("fixed", "broken", "still_failing", "new_failing"):
+                for cid in proof["comparison"][key][:5]:
+                    print(f"    {key}: {cid}")
+            for note in proof["notes"]:
+                print(f"  ! {note}")
+            for label in ("base", "head"):
+                for sample in proof[label].get("failure_samples", [])[:2]:
+                    print(f"  {label} failure: {sample[:220]}")
+                if proof[label]["tests"] == 0 and proof[label]["output_tail"]:
+                    print(f"  --- {label} output (tail) ---\n" + proof[label]["output_tail"][-800:])
+            print("  (not isolated; run on this machine)")
+        return 1 if proof["counts"]["broken"] or proof["head"]["failed"] else 0
 
     if args.command == "models":
         from devtruth.summarize import available_models, is_installed
