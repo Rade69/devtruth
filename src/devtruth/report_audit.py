@@ -73,8 +73,12 @@ def _strip_noise(text: str) -> str:
     return cleaned
 
 
-def extract_claimed_commits(text: str) -> list[str]:
-    """Extract candidate Git commit SHAs from the report text (7-40 hex characters)."""
+def extract_claimed_commits(text: str, repo: Path | None = None) -> list[str]:
+    """Extract candidate Git commit SHAs from the report text (7-40 hex characters).
+
+    Tokens made only of digits or only of a-f letters look like dates or words, so they are skipped,
+    unless `repo` is given and the token really resolves to a commit there (a SHA can legitimately be all digits).
+    """
     cleaned = _strip_noise(text)
     found: list[str] = []
     seen: set[str] = set()
@@ -84,7 +88,8 @@ def extract_claimed_commits(text: str) -> list[str]:
         has_digit = any(ch.isdigit() for ch in token)
         has_hex_letter = any(ch in "abcdef" for ch in token)
         if not (has_digit and has_hex_letter):
-            continue
+            if repo is None or not run_git(repo, ["cat-file", "-e", f"{token}^{{commit}}"])[0]:
+                continue
         if token not in seen:
             seen.add(token)
             found.append(token)
@@ -178,7 +183,7 @@ def audit_report(
         self_rel = None
 
     text = report.read_text(encoding="utf-8", errors="replace")
-    claimed_commits = extract_claimed_commits(text)
+    claimed_commits = extract_claimed_commits(text, repo)
     claimed_paths = extract_claimed_paths(text, self_rel_path=self_rel)
 
     commit_results = [_verify_commit(repo, sha) for sha in claimed_commits]

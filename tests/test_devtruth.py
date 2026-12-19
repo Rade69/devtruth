@@ -539,5 +539,22 @@ class DevTruthTests(unittest.TestCase):
             self.assertIn("Test trace `junit.xml`", build_evidence(repo, "feature/t"))
 
 
+    def test_all_digit_commit_sha_is_recognised_only_when_it_resolves(self) -> None:
+        from devtruth.report_audit import extract_claimed_commits
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            short = ""
+            for n in range(900):  # find a commit whose 8-character id is made only of digits
+                _git(repo, "commit", "--allow-empty", "-m", f"c{n}")
+                short = _git(repo, "rev-parse", "--short=8", "HEAD")
+                if short.isdigit():
+                    break
+            if not short.isdigit():
+                self.skipTest("no all-digit commit id found")
+            self.assertEqual(extract_claimed_commits(f"commit {short}"), [])  # looks like a number without a repo
+            self.assertEqual(extract_claimed_commits(f"commit {short}", repo), [short])
+            self.assertEqual(extract_claimed_commits("date 20261118", repo), [])  # a date does not resolve
+
+
 if __name__ == "__main__":
     unittest.main()

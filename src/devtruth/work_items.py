@@ -206,7 +206,7 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[
                 "work_status_raw": (
                     fm.get("work_status") if isinstance(fm.get("work_status"), str) else None
                 ),
-                "claimed_commits": extract_claimed_commits(text),
+                "claimed_commits": extract_claimed_commits(text, repo_path),
                 "claimed_paths": extract_claimed_paths(text, self_rel_path=rel),
                 "mtime": mtime,
             }
