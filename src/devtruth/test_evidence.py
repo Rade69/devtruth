@@ -201,3 +201,60 @@ def collect_test_evidence(
         level = "STALE"
         reason = "Test results exist, but the code changed after they were written."
     return {"level": level, "reason": reason, "sources": sources[:5]}
+
+
+# ---------------------------------------------------------------------------------------------
+# Claims about tests inside an agent's report, compared with the traces above.
+# ---------------------------------------------------------------------------------------------
+
+_PASS_CLAIM_RES = [
+    re.compile(r"\ball\s+(?:the\s+)?tests?\s+(?:pass(?:ed|ing)?|are\s+green|green)\b", re.IGNORECASE),
+    re.compile(r"\btests?\s+(?:pass(?:ed|ing)?|are\s+green)\b", re.IGNORECASE),
+    re.compile(r"\b\d+\s+(?:tests?\s+)?pass(?:ed|ing)\b", re.IGNORECASE),
+]
+_COUNT_RE = re.compile(r"\b(\d+)\s+(?:tests?\s+)?pass(?:ed|ing)\b", re.IGNORECASE)
+_FAIL_COUNT_RE = re.compile(r"\b(\d+)\s+(?:tests?\s+)?fail(?:ed|ing|ures?)\b", re.IGNORECASE)
+
+
+def extract_test_claims(text: str, extra_patterns: list[str] | None = None) -> dict[str, Any]:
+    """Find statements like "all tests pass" / "12 passed" in a report. Purely textual, no judgement yet."""
+    patterns = _PASS_CLAIM_RES + [re.compile(p, re.IGNORECASE) for p in (extra_patterns or [])]
+    # Ignore negations on the same line, e.g. "tests did not pass" / "not all tests pass".
+    pass_lines = []
+    for line in text.splitlines():
+        if any(p.search(line) for p in patterns) and not re.search(r"\b(not|n't|never|no)\b", line, re.IGNORECASE):
+            pass_lines.append(line.strip()[:160])
+    counts = [int(m.group(1)) for m in _COUNT_RE.finditer(text)]
+    failed_counts = [int(m.group(1)) for m in _FAIL_COUNT_RE.finditer(text)]
+    return {
+        "claims_pass": bool(pass_lines),
+        "example": pass_lines[0] if pass_lines else None,
+        "passed_counts": counts[:5],
+        "failed_counts": failed_counts[:5],
+    }
+
+
+def judge_test_claims(claims: dict[str, Any] | None, evidence: dict[str, Any]) -> dict[str, Any]:
+    """Compare what the report says about tests with what the traces show."""
+    if not claims or not (claims.get("claims_pass") or claims.get("passed_counts")):
+        return {"verdict": "NO_CLAIM", "detail": "The report makes no claim that tests passed."}
+    level = evidence.get("level", "NONE")
+    sources = evidence.get("sources") or []
+    top = sources[0] if sources else None
+    if level == "FRESH_FAIL" and top:
+        return {"verdict": "CONTRADICTED",
+                "detail": f"The report says tests passed, but the latest trace shows {top['failed']} failed "
+                          f"({top['path']}), written after the last change."}
+    if level == "FRESH_PASS" and top:
+        mismatch = [n for n in claims.get("passed_counts", [])
+                    if top["unit"] == "tests" and not top["unknown_total"] and n != top["total"]]
+        if mismatch and top["total"] not in claims.get("passed_counts", []):
+            return {"verdict": "COUNT_DIFFERS",
+                    "detail": f"The report says {mismatch[0]} tests passed; the trace has {top['total']} "
+                              f"({top['path']}). A partial run may explain it."}
+        return {"verdict": "SUPPORTED", "detail": f"The claim is consistent with the fresh trace {top['path']}."}
+    if level == "STALE":
+        return {"verdict": "STALE_EVIDENCE",
+                "detail": "The report says tests passed, but the code changed after the only trace was written."}
+    return {"verdict": "UNPROVEN",
+            "detail": "The report says tests passed, but no test trace exists to confirm it."}

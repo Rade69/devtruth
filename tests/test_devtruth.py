@@ -556,5 +556,38 @@ class DevTruthTests(unittest.TestCase):
             self.assertEqual(extract_claimed_commits("date 20261118", repo), [])  # a date does not resolve
 
 
+    def test_test_claims_are_judged_against_traces(self) -> None:
+        from devtruth.test_evidence import extract_test_claims, judge_test_claims
+        claim = extract_test_claims("Ran the suite: 12 passed, 0 failed.\nAll tests pass.")
+        self.assertTrue(claim["claims_pass"])
+        self.assertEqual(claim["passed_counts"], [12])
+        self.assertFalse(extract_test_claims("Some tests did not pass yet.")["claims_pass"])
+        self.assertEqual(judge_test_claims(extract_test_claims("nothing"), {"level": "NONE"})["verdict"], "NO_CLAIM")
+        src = {"path": "junit.xml", "total": 10, "failed": 0, "unit": "tests", "unknown_total": False}
+        self.assertEqual(judge_test_claims(claim, {"level": "NONE", "sources": []})["verdict"], "UNPROVEN")
+        self.assertEqual(judge_test_claims(claim, {"level": "STALE", "sources": [src]})["verdict"], "STALE_EVIDENCE")
+        self.assertEqual(judge_test_claims(claim, {"level": "FRESH_PASS", "sources": [src]})["verdict"], "COUNT_DIFFERS")
+        self.assertEqual(judge_test_claims(claim, {"level": "FRESH_PASS", "sources": [dict(src, total=12)]})["verdict"], "SUPPORTED")
+        self.assertEqual(
+            judge_test_claims(claim, {"level": "FRESH_FAIL", "sources": [dict(src, failed=2)]})["verdict"], "CONTRADICTED"
+        )
+
+    def test_report_claiming_passing_tests_contradicted_by_failing_trace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "agent_reports").mkdir()
+            _git(repo, "checkout", "-b", "feature/c")
+            (repo / "c.txt").write_text("x")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "Add c")
+            sha = _git(repo, "rev-parse", "--short", "HEAD")
+            (repo / "agent_reports" / "feature-c.md").write_text(f"# c\nBranch `feature/c`. Commit {sha}. All tests pass.\n")
+            (repo / "junit.xml").write_text('<testsuite><testcase name="a"><failure/></testcase></testsuite>')
+            item = collect_work_items(repo, branches=["feature/c"])["items"][0]
+            self.assertEqual(item["test_claim_check"]["verdict"], "CONTRADICTED")
+            self.assertEqual(item["state"], "NEEDS_ATTENTION")
+            self.assertIn("Claim check, tests (CONTRADICTED)", build_evidence(repo, "feature/c"))
+
+
 if __name__ == "__main__":
     unittest.main()

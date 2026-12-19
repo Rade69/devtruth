@@ -22,7 +22,7 @@ _KNOWN_KEYS = {
     "default_branch", "task_globs", "report_globs", "task_key_pattern", "pr_draft_prefix",
     "test_markers", "rule_files", "rule_sections", "verify_cmd", "require_work_status",
     "risk_files_threshold", "risk_paths", "review_chain", "summary_language",
-    "branch_hint_words", "review_words", "test_result_globs",
+    "branch_hint_words", "review_words", "test_result_globs", "test_claim_patterns",
 }
 
 
@@ -43,6 +43,7 @@ class ProjectConfig:
     review_chain: list[str] = field(default_factory=list)
     summary_language: str = "English"
     test_result_globs: list[str] = field(default_factory=list)
+    test_claim_patterns: list[str] = field(default_factory=list)
     branch_hint_words: list[str] = field(default_factory=lambda: ["Branch"])
     review_words: list[str] = field(default_factory=lambda: ["review"])
     source: str = "default"

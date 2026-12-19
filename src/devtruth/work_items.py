@@ -27,7 +27,7 @@ from devtruth.git_truth import (
 from devtruth.herdr import assign_to_worktrees, live_terminals
 from devtruth.config import ProjectConfig, load_config
 from devtruth.report_audit import extract_claimed_commits, extract_claimed_paths
-from devtruth.test_evidence import collect_test_evidence
+from devtruth.test_evidence import collect_test_evidence, extract_test_claims, judge_test_claims
 from devtruth.verify_stamp import read_verify_stamp
 
 def _branch_hint_re(cfg: ProjectConfig) -> re.Pattern[str]:
@@ -208,6 +208,7 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[
                 ),
                 "claimed_commits": extract_claimed_commits(text, repo_path),
                 "claimed_paths": extract_claimed_paths(text, self_rel_path=rel),
+                "test_claims": extract_test_claims(text, cfg.test_claim_patterns),
                 "mtime": mtime,
             }
         )
@@ -554,6 +555,14 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
     elif git["commit_count"] > 0 and te_level == "NONE":
         facts.append("no trace of an executed test run")
 
+    tc = item.get("test_claim_check") or {}
+    if tc.get("verdict") in ("CONTRADICTED", "COUNT_DIFFERS", "STALE_EVIDENCE"):
+        issues.append("test claim: " + tc["detail"])
+    elif tc.get("verdict") == "UNPROVEN":
+        facts.append("the report says tests passed, no trace confirms it")
+    elif tc.get("verdict") == "SUPPORTED":
+        facts.append("the test claim in the report matches the trace")
+
     vf = verify["freshness"]
     if vf == "FRESH_PASS":
         facts.append("verify PASS (fresh)")
@@ -579,6 +588,7 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
         merge_outcome == "CONFLICT"
         or vf == "FRESH_FAIL"
         or te_level == "FRESH_FAIL"
+        or tc.get("verdict") in ("CONTRADICTED", "STALE_EVIDENCE")
         or (cross and cross["status"] == "CLAIM_MISMATCH")
     ):
         state = "NEEDS_ATTENTION"
@@ -803,6 +813,7 @@ def collect_work_items(
                     "work_status_raw": impl_report["work_status_raw"],
                     "work_status_required": cfg.require_work_status,
                     "claimed_files_count": len(impl_report["claimed_paths"]),
+                    "test_claims": impl_report["test_claims"],
                 }
                 if impl_report
                 else None
@@ -841,6 +852,9 @@ def collect_work_items(
                 Path(wt) if wt else None, item["branch"], item["git"]["files"],
                 item["git"].get("dirty_sample") or [], cfg.test_markers, cfg.test_result_globs,
             )
+        )
+        item["test_claim_check"] = judge_test_claims(
+            (item.get("report") or {}).get("test_claims"), item["test_evidence"]
         )
         item["risk"] = _assess_risk(item, peers, cfg)
         item["review_chain"] = _assess_review_chain(item, cfg)

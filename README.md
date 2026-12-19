@@ -60,6 +60,13 @@ results, not a proof. Add your own locations with `test_result_globs` (JUnit XML
 `pest --log-junit .devtruth/junit.xml` or `pytest --junitxml=.devtruth/junit.xml` (`.devtruth/` is per worktree and normally git-ignored,
 so the trace belongs to exactly one branch and cannot be committed by accident).
 
+## Claims about tests are checked, not believed
+
+If a report says "all tests pass" or "12 passed", `devtruth` compares that sentence with the test traces and labels it:
+`SUPPORTED` (a fresh trace agrees), `CONTRADICTED` (a fresh trace shows failures), `STALE_EVIDENCE` (code changed after the trace),
+`COUNT_DIFFERS` (a different number of tests) or `UNPROVEN` (no trace at all). `CONTRADICTED` and `STALE_EVIDENCE` change the card
+state; `UNPROVEN` is shown as a note because many projects leave no trace yet. For other languages add regexes with `test_claim_patterns`.
+
 ## Commands
 
 | command | what it does |
@@ -92,6 +99,7 @@ All commands accept `--repo <path>` (default: the current folder).
 | `summary_language` | language the model should write the summary in (default: `English`) |
 | `branch_hint_words` | words that introduce a branch name in task/report text (default: `["Branch"]`) |
 | `review_words` | words in a file name that mark a review report (default: `["review"]`) |
+| `test_claim_patterns` | extra regexes (e.g. in your language) that count as "tests passed" in a report |
 | `test_result_globs` | extra JUnit XML locations to read as test traces |
 | `test_markers`, `pr_draft_prefix`, `verify_cmd` | test detection, PR draft file prefix, command for the stamp |
 

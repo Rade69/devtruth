@@ -193,6 +193,10 @@ def build_evidence(
     else:
         fact(f"No trace of an executed test run was found ({te.get('reason', 'no worktree')}).")
 
+    tc = item.get("test_claim_check") or {}
+    if tc.get("verdict") not in (None, "NO_CLAIM"):
+        fact(f"Claim check, tests ({tc['verdict']}): {tc['detail']}")
+
     fresh = verify["freshness"]
     stamp = verify.get("stamp") or {}
     if fresh in ("FRESH_PASS", "FRESH_FAIL"):
