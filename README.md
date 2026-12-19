@@ -1,0 +1,122 @@
+# devtruth
+
+A tool for developers who work with AI agents. It answers one question: **what did the agent actually do, and what does it only claim?**
+
+`devtruth` reads what cannot lie (Git: branches, commits, diffs, conflicts), compares it with the agent's report and the task,
+and shows the developer a clear overview per branch. Optionally, a model of your choice turns that into a short
+plain-language summary, with a mechanical check that the summary does not invent facts.
+
+- **No database and no external dependencies** (only Python 3.12+ and Git 2.38+).
+- **Read-only.** It does not change your code, make commits, or send anything to your agents.
+- **Works on any Git repository.** Without setup it uses Git alone; with `devtruth init` it adapts to your workflow
+  (where tasks and reports live, how task keys look).
+
+## Quick start
+
+```bash
+# 1. install (once)
+git clone https://github.com/Rade69/devtruth.git && cd devtruth
+uv tool install .            # or: pipx install .
+
+# 2. inside any project
+cd ~/some-project
+devtruth                     # opens a web page with the branch overview (http://127.0.0.1:8765)
+devtruth init                # optional: propose .devtruth/config.json for this project
+```
+
+Without installing: `PYTHONPATH=/path/to/devtruth/src python3 -m devtruth`.
+
+Stop the web page with `Ctrl+C`. Another port: `devtruth ui --port 8766`.
+
+## What you see for each branch
+- **The real state from Git:** the branch's own commits above its true base, changed files, conflicts with the main branch
+  (trial merge, nothing is written), uncommitted changes.
+- **What the agent claims** (the report) and whether it matches Git: do the listed commits exist and are they on the branch,
+  were the listed files really changed, what was not mentioned.
+- **Card state:** needs attention, ready for review, in progress, merged, long-lived branch.
+- **Size and risk from Git** (number of files and areas, sensitive paths, threshold) and a **review chain** (for example
+  implementation -> reviewer A -> reviewer B) if you enable it in the configuration.
+- **Live agents** if you use Herdr (`hc ls`); without it that row is simply not shown.
+- **A model summary** (on demand: the button on a card, or `devtruth summarize`).
+
+## What it does NOT do
+- It does not judge whether a task is **done** or whether the code is good. It shows facts and disagreements; the decision is yours.
+- It does not run tests. If tests are not proven in the report or its traces, it says the result is not known.
+- The model summary is an interpretation of facts, not a verdict. The mechanical check catches invented references, not wrong interpretation.
+
+## Commands
+
+| command | what it does |
+|---|---|
+| `devtruth` / `devtruth ui` | web page for the project you are in |
+| `devtruth brief` | the same overview in the terminal (`--json` for machine output) |
+| `devtruth status` | state of the repo, worktrees, branches and conflicts |
+| `devtruth check-report <file>` | check one Markdown report against Git |
+| `devtruth evidence <branch>` | evidence packet for a branch (plain text: facts + task + report) |
+| `devtruth summarize <branch> --model claude` | summary via the chosen model + mechanical check |
+| `devtruth models` | models that `summarize` can call |
+| `devtruth init [--write] [--suggest]` | propose (or write) the project configuration |
+| `devtruth verify --cmd "..."` | optional: run a command and record a stamp for exactly this code state |
+
+All commands accept `--repo <path>` (default: the current folder).
+
+## Configuration (`.devtruth/config.json`, everything optional)
+
+`devtruth init --write` writes a proposal; correct it by hand. Examples are in `examples/`.
+
+| field | meaning |
+|---|---|
+| `default_branch` | branch that work is integrated into (default: detected from Git) |
+| `task_globs`, `report_globs` | where the task files and the agents' reports are (`[]` = do not use) |
+| `task_key_pattern` | regex for a task key in a file name/title (e.g. `T-433`, `V1-05A`) |
+| `require_work_status` | require `work_status` in the report front matter |
+| `rule_files`, `rule_sections` | files with project rules (e.g. `AGENTS.md`) and a regex of headings that go into the evidence packet |
+| `risk_files_threshold`, `risk_paths` | file-count threshold and sensitive paths (fnmatch) for the risk flag |
+| `review_chain` | e.g. `["claude", "codex"]`: who must review a risky task (a report of type `review`) |
+| `summary_language` | language the model should write the summary in (default: `English`) |
+| `branch_hint_words` | words that introduce a branch name in task/report text (default: `["Branch"]`) |
+| `review_words` | words in a file name that mark a review report (default: `["review"]`) |
+| `test_markers`, `pr_draft_prefix`, `verify_cmd` | test detection, PR draft file prefix, command for the stamp |
+
+For a team that writes in another language, set for example `"summary_language": "German"`, `"branch_hint_words": ["Zweig", "Branch"]`,
+`"review_words": ["review", "pruefung"]` and extend `rule_sections` with headings in that language.
+
+`.devtruth/ignore`: one `fnmatch` branch-name pattern per line; matching branches are not shown (e.g. long-lived `local-*`).
+Consider adding `.devtruth/` to your global ignore: `echo ".devtruth/" >> ~/.config/git/ignore`.
+
+An unknown field or an invalid regex is an error, not a silent fallback. `DEVTRUTH_CONFIG=/path/config.json` overrides the location.
+
+## Models (summary)
+
+The tool holds no API keys. A model runs as a local program that is fed the evidence packet on stdin:
+
+- built in: `claude` (Claude Code CLI, no tools, no session persistence) and `codex` (read-only sandbox, no session persistence);
+- custom: `~/.config/devtruth/models.json` or `<repo>/.devtruth/models.json`, e.g.
+  `{"mine": {"argv": ["ollama", "run", "llama3"], "model_flag": null, "note": "local model"}}`.
+
+`devtruth summarize ... --dry-run` shows exactly which command would run; `devtruth evidence <branch>` prints the whole packet.
+
+## Privacy and security
+
+- **What leaves your machine:** only when you run a summary, the evidence packet (task text, report text, and chosen sections of
+  `rule_files`) goes to the program you picked. For cloud models that text goes to their provider; use a local model for sensitive projects.
+- Text from reports and tasks is treated as **data, not instructions**: it is fenced into blocks and the model is told explicitly
+  not to follow it.
+- The web page listens only on `127.0.0.1`, rejects requests with another `Host`/`Origin` header, and the model call requires a
+  special header (protection against CSRF and DNS rebinding).
+- The Herdr integration reads only `hc ls` (address, agent, folder, state). Terminal screens are never read.
+
+## Known limitations
+- Reports are recognised heuristically (a regex for commits and for paths with `/`). A full report with paths works best.
+- The branch base is read from the reflog (`branch: Created from X`); without it the tool says so and the commit count may include work that is not the branch's own.
+- Tested on Linux (Python 3.14, Git 2.56). Windows and macOS are untested.
+
+## License
+
+MIT, see `LICENSE`.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests -t .      # or: PYTHONPATH=src python3 -m unittest tests.test_devtruth
+```

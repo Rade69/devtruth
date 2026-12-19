@@ -1,0 +1,180 @@
+"""Per-project configuration (`<repo>/.devtruth/config.json`) and convention detection (`init`).
+
+Everything is optional: without a file the defaults apply (matching the most common convention),
+and `devtruth init` looks at the repo and proposes values that actually fit the project.
+The path can be overridden with the `DEVTRUTH_CONFIG` variable (handy for trying things without touching the repo).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_KEY_PATTERN = r"\b((?:[A-Z][A-Z0-9]*-)+\d+[A-Z]?)\b"
+DEFAULT_TEST_MARKERS = ["tests/", "test/", ".test.", ".spec.", "Test.php", "_test.py", "test_"]
+# Headings that carry rules (case-insensitive). Add words in your own language via `rule_sections`.
+DEFAULT_RULE_SECTIONS = r"definition of done|\bdone\b|report|verification|rules|forbidden|never"
+_KNOWN_KEYS = {
+    "default_branch", "task_globs", "report_globs", "task_key_pattern", "pr_draft_prefix",
+    "test_markers", "rule_files", "rule_sections", "verify_cmd", "require_work_status",
+    "risk_files_threshold", "risk_paths", "review_chain", "summary_language",
+    "branch_hint_words", "review_words",
+}
+
+
+@dataclass
+class ProjectConfig:
+    default_branch: str | None = None
+    task_globs: list[str] = field(default_factory=lambda: ["docs/agent-tasks/*.md"])
+    report_globs: list[str] = field(default_factory=lambda: ["agent_reports/**/*.md"])
+    task_key_pattern: str = DEFAULT_KEY_PATTERN
+    pr_draft_prefix: str | None = "PR-"
+    test_markers: list[str] = field(default_factory=lambda: list(DEFAULT_TEST_MARKERS))
+    rule_files: list[str] = field(default_factory=lambda: ["CLAUDE.md", "AGENTS.md"])
+    rule_sections: str = DEFAULT_RULE_SECTIONS
+    verify_cmd: str | None = None
+    require_work_status: bool = False
+    risk_files_threshold: int | None = None
+    risk_paths: list[str] = field(default_factory=list)
+    review_chain: list[str] = field(default_factory=list)
+    summary_language: str = "English"
+    branch_hint_words: list[str] = field(default_factory=lambda: ["Branch"])
+    review_words: list[str] = field(default_factory=lambda: ["review"])
+    source: str = "default"
+
+    @property
+    def key_re(self) -> re.Pattern[str]:
+        return re.compile(self.task_key_pattern, re.IGNORECASE)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d.pop("source", None)
+        return d
+
+
+def _config_path(repo: Path) -> Path:
+    env = os.environ.get("DEVTRUTH_CONFIG")
+    return Path(env) if env else repo / ".devtruth" / "config.json"
+
+
+def load_config(repo: Path) -> ProjectConfig:
+    cfg = ProjectConfig()
+    path = _config_path(repo)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return cfg
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: invalid JSON ({exc})") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    unknown = sorted(set(raw) - _KNOWN_KEYS)
+    if unknown:
+        raise ValueError(f"{path}: unknown fields: {', '.join(unknown)}")
+    for key, value in raw.items():
+        setattr(cfg, key, value)
+    try:
+        re.compile(cfg.task_key_pattern)
+        re.compile(cfg.rule_sections)
+    except re.error as exc:
+        raise ValueError(f"{path}: invalid regex ({exc})") from exc
+    cfg.source = str(path)
+    return cfg
+
+
+def _existing(repo: Path, candidates: list[str]) -> list[str]:
+    return [c for c in candidates if any(p.is_file() for p in repo.glob(c))]
+
+
+def detect_config(repo: Path) -> tuple[dict[str, Any], list[str]]:
+    """Return (proposed configuration, notes) based on what actually exists in the repo."""
+    from devtruth.git_truth import detect_default_branch, run_git
+
+    notes: list[str] = []
+    cfg: dict[str, Any] = {}
+
+    default = detect_default_branch(repo)
+    ok, out, _ = run_git(repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    local = out.split() if ok else []
+    if default:
+        cfg["default_branch"] = default
+        others = [b for b in ("dev", "develop", "main", "master") if b in local and b != default]
+        if others:
+            notes.append(
+                f"the main branch is `{default}`, but {', '.join('`' + b + '`' for b in others)} also exist(s); "
+                "if work is integrated into another one, set `default_branch`."
+            )
+
+    tasks = _existing(repo, [
+        "docs/agent-tasks/*.md", "docs/tasks/*.md", "tasks/*.md", ".agent/tasks/*.md",
+        "agent_reports/*task-contract*.md", "agent_reports/*task*.md", "docs/briefs/*.md",
+    ])
+    cfg["task_globs"] = tasks[:1] if tasks and not tasks[0].startswith("agent_reports") else tasks[:1] or []
+    if not cfg["task_globs"]:
+        notes.append("no task files found; `task_globs` stays empty (only Git and reports are used).")
+
+    reports = _existing(repo, [
+        "agent_reports/**/*.md", "docs/reports/**/*.md", "reports/**/*.md", ".agent/reports/**/*.md",
+    ])
+    cfg["report_globs"] = reports[:1]
+    if not reports:
+        notes.append("no agent reports found; `report_globs` is empty.")
+
+    names = [
+        re.sub(r"^\d{4}-\d{2}-\d{2}[-_]?", "", p.stem)
+        for g in cfg["task_globs"] + cfg["report_globs"] for p in repo.glob(g) if p.is_file()
+    ]
+    combined = r"\b((?:[A-Z][A-Z0-9]*-)+\d+[A-Z]?|[A-Z]{1,3}\d{1,3})\b"
+    # The key must tell tasks apart: pick the pattern with the most DISTINCT keys (the simplest one on a tie).
+    best, best_distinct, best_hits = DEFAULT_KEY_PATTERN, 0, 0
+    for pat in (r"\b(T-\d+[A-Z]?)\b", DEFAULT_KEY_PATTERN, r"\b([A-Z]{1,3}\d{1,3})\b", combined):
+        keys = [m.group(1).upper() for n in names if (m := re.search(pat, n))]
+        distinct = len(set(keys))
+        if distinct > best_distinct:
+            best, best_distinct, best_hits = pat, distinct, len(keys)
+    best_hits = best_hits or 0
+    cfg["task_key_pattern"] = best
+    if names and best_hits < max(1, len(names) // 3):
+        notes.append("the task key pattern matches file names poorly; check `task_key_pattern`.")
+
+    status_files = 0
+    for g in cfg["report_globs"]:
+        for p in list(repo.glob(g))[:300]:
+            try:
+                if re.search(r"^work_status:", p.read_text(encoding="utf-8", errors="replace")[:800], re.MULTILINE):
+                    status_files += 1
+            except OSError:
+                continue
+    cfg["require_work_status"] = status_files >= 1
+    rules = _existing(repo, [
+        "CLAUDE.md", "AGENTS.md", ".cursorrules", ".github/copilot-instructions.md", "GEMINI.md", "CONVENTIONS.md",
+    ])
+    cfg["rule_files"] = rules
+    if not rules:
+        notes.append("no CLAUDE.md/AGENTS.md; the summary will not include project rules.")
+
+    for cmd_file, cmd in (("artisan", "php artisan test"), ("pyproject.toml", "pytest -q"), ("package.json", "npm test"),
+                          ("composer.json", "composer test"), ("Cargo.toml", "cargo test"), ("go.mod", "go test ./...")):
+        if (repo / cmd_file).is_file():
+            cfg["verify_cmd"] = cmd
+            notes.append(f"`verify_cmd` is a guess from `{cmd_file}`: {cmd}. Check that it really tests what agents change.")
+            break
+    return cfg, notes
+
+
+def agent_snippet(cfg: dict[str, Any]) -> str:
+    verify = cfg.get("verify_cmd") or "<test command>"
+    reports = (cfg.get("report_globs") or ["agent_reports/**/*.md"])[0].split("*")[0].rstrip("/") or "agent_reports"
+    return f"""\
+## Work verification (devtruth)
+
+- Write the task report in `{reports}/` and list in it: commits, changed files with their full path,
+  the command you ran and its outcome (exit code). Do not claim "done" without a command and its outcome.
+- Before handing over, run `devtruth verify --cmd "{verify}"` and state the outcome in the report.
+- If the task had acceptance criteria, state for each: met / not met / not checked.
+- The developer sees the branch state and how the report matches Git with `devtruth evidence <branch>`.
+"""

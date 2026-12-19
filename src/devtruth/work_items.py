@@ -1,0 +1,840 @@
+"""Unified overview of work per task/branch (`WorkItem`).
+
+Deterministically combines four real sources, with no database and no LLM:
+1. Tasks from files (`docs/agent-tasks/*.md`),
+2. The real Git state of the branch and worktree (commits, `+ins/-del` diff, dirty files, `merge-tree`),
+3. The agents' reports (`agent_reports/*.md`),
+4. The verification stamp (`verify_stamp`) for that worktree.
+
+From those facts it builds a clear, checkable picture for the developer: what was actually
+done, whether the report matches Git, and what is still missing before the merge.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from devtruth.git_truth import (
+    detect_default_branch,
+    list_local_branches,
+    list_worktrees,
+    run_git,
+)
+from devtruth.herdr import assign_to_worktrees, live_terminals
+from devtruth.config import ProjectConfig, load_config
+from devtruth.report_audit import extract_claimed_commits, extract_claimed_paths
+from devtruth.verify_stamp import read_verify_stamp
+
+def _branch_hint_re(cfg: ProjectConfig) -> re.Pattern[str]:
+    """Regex for text like "Branch `feature/x`"; the leading words come from `branch_hint_words`."""
+    words = "|".join(re.escape(w) for w in cfg.branch_hint_words) or "Branch"
+    return re.compile(rf"(?:{words})\s+\*{{0,2}}`([A-Za-z0-9._/-]+)`\*{{0,2}}", re.IGNORECASE)
+_FM_LINE_RE = re.compile(r"^([a-z_]+):\s*(.+)$", re.IGNORECASE)
+
+
+def _slug(branch_name: str) -> str:
+    """`feature/login-form` -> `login-form`."""
+    return branch_name.split("/")[-1].lower()
+
+
+def _strip_inline_comment(value: str) -> str:
+    """Remove a YAML comment (` # ...`) from the end of a value that is not quoted."""
+    value = value.strip()
+    if value[:1] in ("'", '"'):
+        return value
+    cut = re.search(r"\s#", value)
+    return (value[: cut.start()] if cut else value).strip()
+
+
+def _parse_front_matter_simple(text: str) -> dict[str, Any]:
+    """Light parsing of simple YAML front matter without external libraries."""
+    if not text.startswith("---"):
+        return {}
+    lines = text.splitlines()
+    end_idx = None
+    for i in range(1, min(len(lines), 40)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx is None:
+        return {}
+
+    data: dict[str, Any] = {}
+    current_list_key: str | None = None
+    for raw in lines[1:end_idx]:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("- ") and current_list_key:
+            data.setdefault(current_list_key, []).append(stripped[2:].strip().strip("'\""))
+            continue
+        m = _FM_LINE_RE.match(stripped)
+        if m:
+            key = m.group(1).lower()
+            val = _strip_inline_comment(m.group(2)).strip("'\"")
+            if val == "" or val == "[]":
+                data[key] = []
+                current_list_key = key
+            else:
+                data[key] = val
+                current_list_key = None
+    return data
+
+
+def _extract_h1(text: str) -> str | None:
+    for line in text.splitlines()[:45]:
+        s = line.strip()
+        if s.startswith("# "):
+            return s[2:].strip()
+    return None
+
+
+def _glob_files(repo_path: Path, patterns: list[str]) -> dict[Path, float]:
+    found: dict[Path, float] = {}
+    for pattern in patterns:
+        for p in repo_path.glob(pattern):
+            if p.is_file():
+                try:
+                    found[p] = p.stat().st_mtime
+                except OSError:
+                    continue
+    return found
+
+
+def _scan_task_files(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[dict[str, Any]]:
+    """Read the newer task files according to `task_globs`."""
+    key_re = cfg.key_re
+    files = [(m, p) for p, m in _glob_files(repo_path, cfg.task_globs).items()]
+    if not files:
+        return []
+    files.sort(key=lambda item: item[0], reverse=True)
+
+    tasks: list[dict[str, Any]] = []
+    for mtime, p in files[:limit]:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")[:4000]
+        except OSError:
+            continue
+        h1 = _extract_h1(text) or p.stem
+        key_match = key_re.search(p.name) or key_re.search(h1)
+        task_key = key_match.group(1).upper() if key_match else None
+        fm = _parse_front_matter_simple(text)
+        branch_match = _branch_hint_re(cfg).search(text)
+        fm_branch = fm.get("branch") if isinstance(fm.get("branch"), str) else None
+        branch_hint = fm_branch or (branch_match.group(1) if branch_match else None)
+        if not task_key and isinstance(fm.get("task_id"), str):
+            task_key = fm["task_id"].upper()
+        tasks.append(
+            {
+                "path": str(p.relative_to(repo_path)),
+                "name": p.stem.lower(),
+                "task_key": task_key,
+                "title": h1,
+                "branch_hint": branch_hint,
+                "mtime": mtime,
+            }
+        )
+    return tasks
+
+
+_WORK_STATUSES = ("completed", "partial", "blocked")
+
+
+def _valid_work_status(value: Any) -> str | None:
+    """Return `completed|partial|blocked`, or None if the value is none of them."""
+    if isinstance(value, str) and value.strip().lower() in _WORK_STATUSES:
+        return value.strip().lower()
+    return None
+
+
+def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[dict[str, Any]]:
+    """Read the newer Markdown reports according to `report_globs` (task files are excluded)."""
+    key_re = cfg.key_re
+    review_alt = "|".join(re.escape(w) for w in cfg.review_words) or "review"
+    task_paths = set(_glob_files(repo_path, cfg.task_globs))
+    files = [(m, p) for p, m in _glob_files(repo_path, cfg.report_globs).items() if p not in task_paths]
+    if not files:
+        return []
+    files.sort(key=lambda item: item[0], reverse=True)
+
+    reports: list[dict[str, Any]] = []
+    for mtime, p in files[:limit]:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = str(p.relative_to(repo_path))
+        fm = _parse_front_matter_simple(text)
+        h1 = _extract_h1(text) or p.stem
+        branch_match = _branch_hint_re(cfg).search(text[:3000])
+        branch_hint = branch_match.group(1) if branch_match else None
+
+        task_keys: list[str] = []
+        fm_tasks = fm.get("tasks")
+        if isinstance(fm_tasks, list):
+            for item in fm_tasks:
+                for m in key_re.finditer(str(item)):
+                    k = m.group(1).upper()
+                    if k not in task_keys:
+                        task_keys.append(k)
+        for m in key_re.finditer(h1 + " " + p.name):
+            k = m.group(1).upper()
+            if k not in task_keys:
+                task_keys.append(k)
+
+        reports.append(
+            {
+                "path": rel,
+                "name": p.stem.lower(),
+                "is_pr_draft": bool(cfg.pr_draft_prefix) and p.name.upper().startswith(cfg.pr_draft_prefix.upper()),
+                "title": h1,
+                "task_keys": task_keys,
+                "branch_hint": branch_hint,
+                "agent": fm.get("agent") if isinstance(fm.get("agent"), str) else None,
+                "report_type": fm.get("report_type") if isinstance(fm.get("report_type"), str) else None,
+                "is_review": (
+                    (isinstance(fm.get("report_type"), str) and fm["report_type"].strip().lower() == "review")
+                    or bool(re.search(rf"(?:^|[-_ ])(?:{review_alt})(?:[-_ .]|$)", p.stem, re.IGNORECASE))
+                ),
+                "model": fm.get("model") if isinstance(fm.get("model"), str) else None,
+                "work_status": _valid_work_status(fm.get("work_status")),
+                "work_status_raw": (
+                    fm.get("work_status") if isinstance(fm.get("work_status"), str) else None
+                ),
+                "claimed_commits": extract_claimed_commits(text),
+                "claimed_paths": extract_claimed_paths(text, self_rel_path=rel),
+                "mtime": mtime,
+            }
+        )
+    return reports
+
+
+def _branch_diff_summary(
+    repo_path: Path,
+    branch: str,
+    base_ref: str | None,
+) -> dict[str, Any]:
+    """Compute the real scope of changes on the branch relative to the base branch (merge-base)."""
+    if not base_ref or branch == base_ref:
+        # For the main branch itself only look at the last commit
+        ok_f, out_f, _ = run_git(
+            repo_path, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", branch]
+        )
+        files = [line.strip() for line in out_f.splitlines() if line.strip()] if ok_f else []
+        return {
+            "base_ref": base_ref,
+            "default_ref": base_ref,
+            "base_is_default": True,
+            "ahead_of_default": 0,
+            "base_known": True,
+            "commit_count": 0,
+            "files": files,
+            "insertions": 0,
+            "deletions": 0,
+        }
+
+    base, own_count, ahead_of_default, base_known = _detect_base(repo_path, branch, base_ref)
+    ok_stat, out_stat, _ = run_git(repo_path, ["diff", "--numstat", f"{base}...{branch}"])
+    files: list[str] = []
+    insertions = 0
+    deletions = 0
+    if ok_stat and out_stat.strip():
+        for line in out_stat.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            ins, dels, fpath = parts[0], parts[1], parts[2]
+            if ins.isdigit():
+                insertions += int(ins)
+            if dels.isdigit():
+                deletions += int(dels)
+            files.append(fpath)
+
+    return {
+        "base_ref": base,
+        "default_ref": base_ref,
+        "base_is_default": base in (base_ref, f"origin/{base_ref}"),
+        "ahead_of_default": ahead_of_default,
+        "base_known": base_known,
+        "commit_count": own_count,
+        "files": files,
+        "insertions": insertions,
+        "deletions": deletions,
+    }
+
+
+def _count_ahead(repo_path: Path, base: str, branch: str) -> int | None:
+    ok, out, _ = run_git(repo_path, ["rev-list", "--count", f"{base}..{branch}"])
+    return int(out.strip()) if ok and out.strip().isdigit() else None
+
+
+_CREATED_FROM_RE = re.compile(r"^branch: Created from (\S+)$")
+
+
+def _creation_base(repo_path: Path, branch: str) -> str | None:
+    """Read from the reflog what the branch was really created from (`branch: Created from X`)."""
+    ok, out, _ = run_git(repo_path, ["reflog", "show", "--format=%gs", branch])
+    if not ok or not out.strip():
+        return None
+    m = _CREATED_FROM_RE.match(out.strip().splitlines()[-1].strip())
+    if not m or m.group(1) == "HEAD":
+        return None
+    ref = m.group(1)
+    ok_v, _, _ = run_git(repo_path, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+    return ref if ok_v and ref != branch else None
+
+
+def _detect_base(repo_path: Path, branch: str, default_ref: str) -> tuple[str, int, int, bool]:
+    """Determine the branch base and how many commits are really its own work.
+
+    The reliable source is the reflog (`Created from X`). Without it `origin/<main>` is used if
+    it exists (otherwise the main branch), since nothing more precise can be claimed. Returns
+    (base, commits_above_base, commits_above_main, base_confirmed_by_reflog).
+    """
+    ahead_default = _count_ahead(repo_path, default_ref, branch)
+    base = _creation_base(repo_path, branch)
+    known = base is not None
+    if base is None:
+        base = default_ref
+        ok_o, _, _ = run_git(
+            repo_path, ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{default_ref}"]
+        )
+        if ok_o:
+            ahead_origin = _count_ahead(repo_path, f"origin/{default_ref}", branch)
+            if ahead_origin is not None and (
+                ahead_default is None or ahead_origin < ahead_default
+            ):
+                base = f"origin/{default_ref}"
+    own = _count_ahead(repo_path, base, branch)
+    if own is None:
+        own = ahead_default or 0
+    return base, own, ahead_default if ahead_default is not None else own, known
+
+
+def _cross_check_report_on_branch(
+    repo_path: Path,
+    branch: str,
+    report: dict[str, Any],
+    branch_files: list[str],
+    dirty_files: list[str],
+    task_file: str | None = None,
+) -> dict[str, Any]:
+    """Check the commits and files from a report against a SPECIFIC branch (not the main checkout)."""
+    commits_checked: list[dict[str, Any]] = []
+    commit_touched: set[str] = set()
+
+    for sha in report["claimed_commits"]:
+        ok_type, type_out, _ = run_git(repo_path, ["cat-file", "-t", sha])
+        if not ok_type or type_out.strip() != "commit":
+            commits_checked.append({"claimed": sha, "exists": False, "on_branch": False})
+            continue
+        ok_anc, _, _ = run_git(repo_path, ["merge-base", "--is-ancestor", sha, branch])
+        ok_files, files_out, _ = run_git(
+            repo_path, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha]
+        )
+        cfiles = [f.strip() for f in files_out.splitlines() if f.strip()] if ok_files else []
+        if ok_anc:
+            commit_touched.update(cfiles)
+        commits_checked.append(
+            {
+                "claimed": sha,
+                "exists": True,
+                "on_branch": ok_anc,
+                "files_count": len(cfiles),
+            }
+        )
+
+    actual_set = set(branch_files) | commit_touched | set(dirty_files)
+    actual_set.discard(report["path"])
+    if task_file:
+        actual_set.discard(task_file)
+
+    matched_actual: set[str] = set()
+    files_verified = 0
+    for claimed in report["claimed_paths"]:
+        if claimed in actual_set:
+            matched_actual.add(claimed)
+            files_verified += 1
+        else:
+            suffix_hits = [p for p in actual_set if p.endswith("/" + claimed)]
+            if len(suffix_hits) == 1:
+                matched_actual.add(suffix_hits[0])
+                files_verified += 1
+
+    # If the agent gave no full paths, do not report everything as "unreported" when the file count is large;
+    # but always show the exact number of files really changed on the branch.
+    unreported = sorted(actual_set - matched_actual) if report["claimed_paths"] else []
+
+    missing_commits = [c for c in commits_checked if not c["exists"]]
+    off_branch_commits = [c for c in commits_checked if c["exists"] and not c["on_branch"]]
+
+    if missing_commits or off_branch_commits:
+        status = "CLAIM_MISMATCH"
+    elif commits_checked or files_verified:
+        status = "VERIFIED_WITH_WARNINGS" if unreported else "VERIFIED"
+    else:
+        status = "UNCHECKED_CLAIMS"
+
+    return {
+        "status": status,
+        "commits_claimed": len(commits_checked),
+        "commits_on_branch": sum(1 for c in commits_checked if c["on_branch"]),
+        "commits_missing": len(missing_commits),
+        "commits_off_branch": len(off_branch_commits),
+        "commits": commits_checked,
+        "files_verified": files_verified,
+        "unreported_count": len(unreported),
+        "unreported_sample": unreported[:8],
+    }
+
+
+def _review_covers_head(repo_path: Path, branch: str, claimed: list[str]) -> bool | None:
+    """True if the review mentions the latest commit of the branch, False if only older ones, None if none."""
+    if not claimed:
+        return None
+    ok, out, _ = run_git(repo_path, ["rev-parse", branch])
+    head = out.strip() if ok else ""
+    return any(head.startswith(c) for c in claimed) if head else None
+
+
+def _area_of(path: str) -> str:
+    parts = path.split("/")
+    return "/".join(parts[:2]) if len(parts) > 2 else parts[0]
+
+
+def _assess_risk(item: dict[str, Any], peers: list[int], cfg: ProjectConfig) -> dict[str, Any]:
+    """Risk from Git: size of the change (files, areas), sensitive paths and the configured threshold."""
+    git = item["git"]
+    files = git["files"]
+    n = git["files_count"]
+    areas = sorted({_area_of(f) for f in files})
+    reasons: list[str] = []
+    if git.get("long_lived") or git.get("merged") or git["commit_count"] == 0:
+        return {"level": "n/a", "files": n, "areas": len(areas), "reasons": [], "rank_text": None}
+    if cfg.risk_files_threshold is not None and n >= cfg.risk_files_threshold:
+        reasons.append(f"{n} files (threshold {cfg.risk_files_threshold})")
+    sensitive = [f for f in files if any(fnmatch.fnmatchcase(f, pat) for pat in cfg.risk_paths)]
+    if sensitive:
+        reasons.append(f"touches sensitive paths ({len(sensitive)}), e.g. {sensitive[0]}")
+    rank_text = None
+    if len(peers) >= 3:
+        smaller = sum(1 for x in peers if x < n)
+        rank_text = f"larger than {smaller} of {len(peers)} tasks in the overview"
+        if cfg.risk_files_threshold is None and len(peers) >= 5 and smaller >= int(0.8 * len(peers)):
+            reasons.append(f"among the largest changes ({rank_text})")
+    return {
+        "level": "high" if reasons else "normal",
+        "files": n,
+        "areas": len(areas),
+        "reasons": reasons,
+        "rank_text": rank_text,
+    }
+
+
+def _assess_review_chain(item: dict[str, Any], cfg: ProjectConfig) -> dict[str, Any]:
+    """Review chain for risky tasks: every required reviewer must have a report of type review."""
+    reviews = item.get("reviews") or []
+    steps = []
+    for name in cfg.review_chain:
+        found = next(
+            (r for r in reviews if name.lower() in f"{r.get('agent') or ''} {r['path']}".lower()), None
+        )
+        steps.append(
+            {
+                "reviewer": name,
+                "done": found is not None,
+                "path": found["path"] if found else None,
+                "covers_head": found.get("covers_head") if found else None,
+            }
+        )
+    required = bool(cfg.review_chain) and (item.get("risk") or {}).get("level") == "high"
+    missing = [s["reviewer"] for s in steps if not s["done"]]
+    return {"required": required, "steps": steps, "missing": missing if required else []}
+
+
+def _short_ref(ref: str | None) -> str:
+    """Shorten a bare SHA (40+ hex) to 8 characters; branch names stay untouched."""
+    if ref and re.fullmatch(r"[0-9a-f]{40,64}", ref):
+        return ref[:8]
+    return ref or "—"
+
+
+def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
+    """Deterministically assemble the state and 1-2 clear sentences for the developer."""
+    git = item["git"]
+    report = item["report"]
+    cross = item["cross_check"]
+    verify = item["verify"]
+    merge_outcome = (git.get("merge_vs_default") or {}).get("outcome")
+
+    issues: list[str] = []
+    facts: list[str] = []
+
+    if git["commit_count"] > 0:
+        facts.append(
+            f"{git['commit_count']} commit(s) above {_short_ref(git['base_ref'])}, {len(git['files'])} files "
+            f"(+{git['insertions']}/-{git['deletions']})"
+        )
+    if not git.get("base_is_default", True) and git.get("ahead_of_default", 0) > git["commit_count"]:
+        facts.append(
+            f"the branch forks from `{_short_ref(git['base_ref'])}`, not from `{git['default_ref']}` "
+            f"({git['ahead_of_default']} commit(s) above {git['default_ref']} are not its own work)"
+        )
+    if not git.get("base_known", True) and git["commit_count"] > 50:
+        issues.append(
+            "the branch base is unknown (no reflog entry), so the commit count probably includes other people's work"
+        )
+    if git["commit_count"] == 0 and git["dirty_count"] == 0:
+        facts.append(f"no own commits above {_short_ref(git['base_ref'])} (already merged or empty)")
+    if git["dirty_count"] > 0:
+        issues.append(f"{git['dirty_count']} uncommitted files in the worktree")
+    if merge_outcome == "CONFLICT":
+        cpaths = (git.get("merge_vs_default") or {}).get("conflicted_paths") or []
+        issues.append(f"CONFLICT with {git['base_ref'] or 'the main branch'} ({len(cpaths)} file(s))")
+
+    if report:
+        who = " / ".join(x for x in (report.get("agent"), report.get("model")) if x) or "agent"
+        if cross:
+            if cross["status"] == "CLAIM_MISMATCH":
+                issues.append(
+                    f"the report disagrees with Git ({cross['commits_missing']} missing, "
+                    f"{cross['commits_off_branch']} off the branch)"
+                )
+            elif cross["commits_claimed"] > 0:
+                facts.append(
+                    f"report ({who}): {cross['commits_on_branch']}/{cross['commits_claimed']} "
+                    f"commit(s) confirmed on the branch"
+                )
+            else:
+                facts.append(f"a report exists ({who})")
+            changed = len(git["files"])
+            if cross["commits_off_branch"] == 0 and cross["commits_missing"] == 0:
+                if report.get("claimed_files_count", 0) == 0 and changed > 0:
+                    issues.append(f"the report names none of the {changed} changed files")
+                elif cross["unreported_count"] > 0:
+                    issues.append(
+                        f"the report does not mention {cross['unreported_count']} of {changed} changed files"
+                    )
+        if report.get("work_status_required") and report.get("work_status") is None:
+            issues.append(
+                "the report has no valid work_status (completed/partial/blocked)"
+                + (f", it says: {report['work_status_raw']!r}" if report.get("work_status_raw") else "")
+            )
+    else:
+        facts.append("no report in agent_reports/")
+
+    risk = item.get("risk") or {}
+    chain = item.get("review_chain") or {}
+    if risk.get("level") == "high":
+        facts.append("RISKY change: " + "; ".join(risk["reasons"]))
+    if chain.get("required") and chain.get("missing"):
+        issues.append("risky change without a review: " + ", ".join(chain["missing"]))
+    stale = [s["reviewer"] for s in chain.get("steps", []) if s["done"] and s["covers_head"] is False]
+    if stale:
+        issues.append("the review does not mention the latest commit of the branch: " + ", ".join(stale))
+
+    vf = verify["freshness"]
+    if vf == "FRESH_PASS":
+        facts.append("verify PASS (fresh)")
+    elif vf == "FRESH_FAIL":
+        issues.append("verify FAIL on this state")
+    elif vf == "STALE":
+        issues.append("the verify stamp is STALE (code changed after the test)")
+    else:
+        facts.append("no local verify stamp")
+
+    # Determine one clear card state
+    if git.get("long_lived"):
+        state = "LONG_LIVED"
+        return state, (
+            f"long-lived local branch: {git['commit_count']} commit(s) above {git['default_ref']}, "
+            f"base unknown, {git['dirty_count']} uncommitted files. This is not a single agent's task, "
+            "so it is not compared with a report. You can hide it in `.devtruth/ignore`."
+        )
+    if git.get("merged"):
+        state = "MERGED"
+        facts.append(f"the branch is already merged into `{git['default_ref']}`")
+    elif (
+        merge_outcome == "CONFLICT"
+        or vf == "FRESH_FAIL"
+        or (cross and cross["status"] == "CLAIM_MISMATCH")
+    ):
+        state = "NEEDS_ATTENTION"
+    elif report and git["dirty_count"] > 0:
+        state = "NEEDS_ATTENTION"
+    elif report and chain.get("required") and chain.get("missing"):
+        state = "NEEDS_ATTENTION"
+    elif report:
+        state = "READY_FOR_REVIEW"
+    elif git["commit_count"] > 0 or git["dirty_count"] > 0:
+        state = "IN_PROGRESS"
+    else:
+        state = "IDLE"
+
+    parts = []
+    if facts:
+        parts.append("; ".join(facts))
+    if issues:
+        parts.append("ATTENTION: " + "; ".join(issues))
+    return state, " · ".join(parts) + "."
+
+
+def load_ignore_patterns(repo_path: Path) -> list[str]:
+    """Read `.devtruth/ignore` (one fnmatch branch-name pattern per line, `#` starts a comment)."""
+    target = repo_path / ".devtruth" / "ignore"
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    patterns = []
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        if line:
+            patterns.append(line)
+    return patterns
+
+
+def collect_work_items(
+    repo_path: Path,
+    limit: int = 12,
+    branches: list[str] | None = None,
+    ignore: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build the list of unified WorkItem cards for the most recent real work in the repo.
+
+    `branches` restricts to exactly the named branches; `ignore` (default: `.devtruth/ignore`)
+    drops branches whose name matches an fnmatch pattern (e.g. long-lived integration branches).
+    """
+    resolved = repo_path.resolve()
+    cfg = load_config(resolved)
+    key_re = cfg.key_re
+    default_branch = cfg.default_branch or detect_default_branch(resolved)
+    patterns = load_ignore_patterns(resolved) if ignore is None else ignore
+    fetch_limit = None if branches else limit + (10 if patterns else 0)
+    only = set(branches) if branches else None
+    wt_info = list_worktrees(resolved, default_branch, limit=fetch_limit, only=only)
+    br_info = list_local_branches(resolved, default_branch, limit=fetch_limit, only=only)
+    tasks = _scan_task_files(resolved, cfg, limit=400)
+    reports = _scan_reports(resolved, cfg, limit=400)
+
+    # Index the worktrees by branch
+    wt_by_branch: dict[str, dict[str, Any]] = {}
+    for wt in wt_info["items"]:
+        br = wt["state"].get("branch")
+        if br and br not in wt_by_branch:
+            wt_by_branch[br] = wt
+
+    # Live agents from Herdr per worktree (only `hc ls`, no screen reading)
+    agents_by_branch = assign_to_worktrees(
+        live_terminals(), {b: wt["path"] for b, wt in wt_by_branch.items()}
+    )
+
+    # Merge the branch candidates (newest branches, without the main one if others are active)
+    if branches:
+        wanted = set(branches)
+        branch_rows = [b for b in br_info["items"] if b["name"] in wanted]
+    else:
+        all_rows = [
+            b
+            for b in br_info["items"]
+            if not any(fnmatch.fnmatchcase(b["name"], pat) for pat in patterns)
+        ]
+        branch_rows = [b for b in all_rows if not b["is_default"]] or all_rows
+        branch_rows = branch_rows[:limit]
+
+    # Indexing for matching: tasks and reports
+    def _find_task(branch_name: str) -> dict[str, Any] | None:
+        slug = _slug(branch_name)
+        key_in_branch = key_re.search(branch_name)
+        branch_task_key = key_in_branch.group(1).upper() if key_in_branch else None
+        # 1) Exact branch_hint in the task file
+        for t in tasks:
+            if t["branch_hint"] and t["branch_hint"].lower() == branch_name.lower():
+                return t
+        # 2) Task key in the branch name (e.g. fix-t439 -> T-439); only when the key is unambiguous
+        if branch_task_key:
+            same = [t for t in tasks if t["task_key"] == branch_task_key]
+            if len(same) == 1:
+                return same[0]
+        # 3) Branch slug in the task file name
+        if len(slug) >= 4:
+            for t in tasks:
+                if slug in t["name"]:
+                    return t
+        return None
+
+    def _find_reports(
+        branch_name: str, task_key: str | None
+    ) -> tuple[dict[str, Any] | None, str | None, list[dict[str, Any]]]:
+        slug = _slug(branch_name)
+        impl_report: dict[str, Any] | None = None
+        pr_draft_path: str | None = None
+        review_reports: list[dict[str, Any]] = []
+        for r in reports:
+            matched = False
+            if r["branch_hint"] and r["branch_hint"].lower() == branch_name.lower():
+                matched = True
+            elif task_key and task_key in r["task_keys"]:
+                matched = True
+            elif len(slug) >= 4 and slug in r["name"]:
+                matched = True
+            if not matched:
+                continue
+            if r["is_pr_draft"]:
+                if pr_draft_path is None:
+                    pr_draft_path = r["path"]
+            elif r["is_review"]:
+                review_reports.append(r)
+            else:
+                if impl_report is None:
+                    impl_report = r
+        return impl_report, pr_draft_path, review_reports
+
+    def _build_one(br: dict[str, Any]) -> dict[str, Any]:
+        branch_name = br["name"]
+        wt = wt_by_branch.get(branch_name)
+        wt_path = Path(wt["path"]) if wt else resolved
+        dirty_files = (
+            (wt["state"]["changed_files"] + wt["state"]["untracked_files"]) if wt else []
+        )
+
+        task = _find_task(branch_name)
+        task_key = task["task_key"] if task else None
+        if not task_key:
+            m = key_re.search(branch_name)
+            task_key = m.group(1).upper() if m else None
+
+        diff_info = _branch_diff_summary(resolved, branch_name, default_branch)
+        # Long-lived local branch (unknown base, hundreds of commits): comparing it with one task makes no sense.
+        long_lived = (not diff_info["base_known"]) and diff_info["commit_count"] > 300
+        if long_lived:
+            impl_report, pr_draft_path, review_reports = None, None, []
+        else:
+            impl_report, pr_draft_path, review_reports = _find_reports(branch_name, task_key)
+        if not task_key and impl_report and impl_report["task_keys"]:
+            task_key = impl_report["task_keys"][0]
+        merged = False
+        if default_branch and branch_name != default_branch and not dirty_files:
+            for target in (default_branch, f"origin/{default_branch}"):
+                ok_m, _, _ = run_git(resolved, ["merge-base", "--is-ancestor", branch_name, target])
+                if ok_m:
+                    merged = True
+                    break
+        cross = (
+            _cross_check_report_on_branch(
+                resolved,
+                branch_name,
+                impl_report,
+                diff_info["files"],
+                dirty_files,
+                task_file=task["path"] if task else None,
+            )
+            if impl_report
+            else None
+        )
+        verify = (
+            read_verify_stamp(wt_path)
+            if wt
+            else {"freshness": "UNVERIFIED", "reason": "The branch has no active worktree.", "stamp": None}
+        )
+
+        title = (
+            (task["title"] if task else None)
+            or (impl_report["title"] if impl_report else None)
+            or br["subject"]
+            or branch_name
+        )
+
+        item: dict[str, Any] = {
+            "task_key": task_key,
+            "title": title,
+            "branch": branch_name,
+            "head_sha": br["short_sha"],
+            "age_seconds": br["age_seconds"],
+            "worktree_path": wt["path"] if wt else None,
+            "task_file": task["path"] if task else None,
+            "pr_draft": pr_draft_path,
+            "git": {
+                "base_ref": diff_info["base_ref"],
+                "default_ref": diff_info["default_ref"],
+                "base_is_default": diff_info["base_is_default"],
+                "ahead_of_default": diff_info["ahead_of_default"],
+                "base_known": diff_info["base_known"],
+                "commit_count": diff_info["commit_count"],
+                "insertions": diff_info["insertions"],
+                "deletions": diff_info["deletions"],
+                "files": diff_info["files"],
+                "files_count": len(diff_info["files"]),
+                "dirty_count": len(dirty_files),
+                "dirty_sample": dirty_files[:10],
+                "last_commit_subject": br["subject"],
+                "merge_vs_default": br.get("merge_vs_default"),
+                "merged": merged,
+                "long_lived": long_lived,
+            },
+            "report": (
+                {
+                    "path": impl_report["path"],
+                    "agent": impl_report["agent"],
+                    "model": impl_report["model"],
+                    "work_status": impl_report["work_status"],
+                    "work_status_raw": impl_report["work_status_raw"],
+                    "work_status_required": cfg.require_work_status,
+                    "claimed_files_count": len(impl_report["claimed_paths"]),
+                }
+                if impl_report
+                else None
+            ),
+            "cross_check": cross,
+            "verify": verify,
+            "live_agents": agents_by_branch.get(branch_name, []),
+            "reviews": [
+                {
+                    "path": r["path"],
+                    "agent": r["agent"],
+                    "model": r["model"],
+                    "work_status": r["work_status"],
+                    "covers_head": _review_covers_head(resolved, branch_name, r["claimed_commits"]),
+                }
+                for r in review_reports
+            ],
+        }
+        return item
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        items = list(pool.map(_build_one, branch_rows))
+
+    # Risk from Git (size of change) and the review chain; relative size is computed among all tasks in the overview.
+    peers = [
+        i["git"]["files_count"]
+        for i in items
+        if not i["git"].get("long_lived") and not i["git"].get("merged") and i["git"]["commit_count"] > 0
+    ]
+    for item in items:
+        item["risk"] = _assess_risk(item, peers, cfg)
+        item["review_chain"] = _assess_review_chain(item, cfg)
+        state, summary_text = _build_developer_summary(item)
+        item["state"] = state
+        item["developer_summary"] = summary_text
+
+    # Sort: NEEDS_ATTENTION first, then READY_FOR_REVIEW, then IN_PROGRESS, then by recency
+    rank = {"NEEDS_ATTENTION": 0, "READY_FOR_REVIEW": 1, "IN_PROGRESS": 2, "IDLE": 3, "MERGED": 4, "LONG_LIVED": 5}
+    items.sort(key=lambda it: (rank.get(it["state"], 9), it["age_seconds"] or 10**9))
+
+    return {
+        "repo_path": str(resolved),
+        "default_branch": default_branch,
+        "items": items,
+        "counts": {
+            "total": len(items),
+            "needs_attention": sum(1 for i in items if i["state"] == "NEEDS_ATTENTION"),
+            "ready_for_review": sum(1 for i in items if i["state"] == "READY_FOR_REVIEW"),
+            "in_progress": sum(1 for i in items if i["state"] == "IN_PROGRESS"),
+            "merged": sum(1 for i in items if i["state"] == "MERGED"),
+            "long_lived": sum(1 for i in items if i["state"] == "LONG_LIVED"),
+        },
+    }

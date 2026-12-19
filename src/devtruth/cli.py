@@ -1,0 +1,497 @@
+"""CLI entry point for `devtruth`: the same data for the terminal, `--json` and the Web UI."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from devtruth.git_truth import (
+    detect_default_branch,
+    list_local_branches,
+    list_markdown_reports,
+    list_recent_commits,
+    list_worktrees,
+    read_git_state,
+)
+from devtruth.report_audit import audit_report
+from devtruth.verify_stamp import read_verify_stamp, run_verify_and_stamp
+from devtruth.work_items import collect_work_items
+
+
+def _use_color() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(text: str, code: str) -> str:
+    if not _use_color():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _fmt_age(seconds: int | None) -> str:
+    if seconds is None:
+        return "—"
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def collect_status_payload(repo_path: Path, limit: int | None = 15) -> dict[str, Any]:
+    """One canonical source of truth for `devtruth status` (CLI, `--json` and Web UI)."""
+    resolved = repo_path.resolve()
+    state = read_git_state(resolved)
+    default_branch = detect_default_branch(resolved) if state.observation_ok else None
+    wt_info = (
+        list_worktrees(resolved, default_branch, limit=limit)
+        if state.observation_ok
+        else {"items": [], "total_count": 0, "prunable_count": 0, "truncated": False}
+    )
+    br_info = (
+        list_local_branches(resolved, default_branch, current_branch=state.branch, limit=limit)
+        if state.observation_ok
+        else {"items": [], "total_count": 0, "truncated": False}
+    )
+    worktrees = wt_info["items"]
+    branches = br_info["items"]
+    commits = list_recent_commits(resolved, limit=10) if state.observation_ok else []
+    verify = read_verify_stamp(resolved, current_state=state)
+    reports = list_markdown_reports(resolved, limit=40) if resolved.is_dir() else []
+
+    conflict_branches = [
+        b["name"]
+        for b in branches
+        if (b.get("merge_vs_default") or {}).get("outcome") == "CONFLICT"
+    ]
+
+    return {
+        "repo_path": str(resolved),
+        "default_branch": default_branch,
+        "state": state.to_dict(),
+        "verify": verify,
+        "worktrees": worktrees,
+        "branches": branches,
+        "recent_commits": commits,
+        "available_reports": reports,
+        "summary": {
+            "observation_ok": state.observation_ok,
+            "worktree_count": wt_info["total_count"],
+            "worktree_shown": len(worktrees),
+            "worktree_prunable": wt_info["prunable_count"],
+            "worktree_truncated": wt_info["truncated"],
+            "branch_count": br_info["total_count"],
+            "branch_shown": len(branches),
+            "branch_truncated": br_info["truncated"],
+            "dirty_files": len(state.changed_files) + len(state.untracked_files),
+            "conflict_branch_count": len(conflict_branches),
+            "conflict_branches": conflict_branches,
+            "verify_freshness": verify["freshness"],
+        },
+    }
+
+
+def _print_status(payload: dict[str, Any]) -> int:
+    state = payload["state"]
+    print(_c(f"REPO: {payload['repo_path']}", "1"))
+    if not state["observation_ok"]:
+        print(_c(f"  [OBSERVATION_FAILED] {state['observation_error']}", "31"))
+        return 2
+
+    branch_label = state["branch"] or "(detached HEAD)"
+    dirty_label = (
+        _c(f"{state['dirty_count']} dirty", "33")
+        if state["is_dirty"]
+        else _c("clean", "32")
+    )
+    print(
+        f"  Branch: {_c(branch_label, '36')} @ {state['short_sha']}  "
+        f"[{dirty_label}]  main: {payload['default_branch'] or '—'}"
+    )
+    if state["head_subject"]:
+        print(
+            f"  HEAD:  {state['head_subject']} "
+            f"({state['head_author'] or '—'}, {_fmt_age(state['head_age_seconds'])} ago)"
+        )
+
+    # Verify stamp
+    verify = payload["verify"]
+    freshness = verify["freshness"]
+    color_map = {
+        "FRESH_PASS": "32",
+        "FRESH_FAIL": "31",
+        "STALE": "33",
+        "UNVERIFIED": "90",
+        "UNKNOWN": "31",
+    }
+    print(f"\n{_c('VERIFICATION', '1')}")
+    print(f"  Status: {_c(freshness, color_map.get(freshness, '0'))} — {verify['reason']}")
+    stamp = verify.get("stamp")
+    if stamp:
+        print(
+            f"  Command: {stamp['command']}  "
+            f"(exit={stamp['exit_code']}, {stamp['duration_seconds']}s, @ {stamp['short_sha']})"
+        )
+
+    # Dirty files (show up to 25 so the terminal is not flooded)
+    dirty_all = [( "M", p) for p in state["changed_files"]] + [("?", p) for p in state["untracked_files"]]
+    if dirty_all:
+        print(f"\n{_c(f'UNCOMMITTED CHANGES ({len(dirty_all)})', '1')}")
+        for marker, path in dirty_all[:25]:
+            col = "33" if marker == "M" else "36"
+            print(f"  {_c(marker, col)} {path}")
+        if len(dirty_all) > 25:
+            print(_c(f"  ... and {len(dirty_all) - 25} more files (use --json or devtruth ui)", "90"))
+
+    # Worktrees
+    summary = payload["summary"]
+    worktrees = payload["worktrees"]
+    if len(worktrees) > 1 or summary["worktree_prunable"]:
+        wt_note = f" ({summary['worktree_shown']}/{summary['worktree_count']} active"
+        if summary["worktree_prunable"]:
+            wt_note += f", {summary['worktree_prunable']} prunable"
+        wt_note += ")"
+        print(f"\n{_c('WORKTREES' + wt_note, '1')}")
+        for wt in worktrees:
+            ws = wt["state"]
+            merge = wt.get("merge_vs_default") or {}
+            outcome = merge.get("outcome", "—")
+            m_color = {"NO_CONFLICT": "32", "CONFLICT": "31", "UNKNOWN": "33"}.get(outcome, "90")
+            print(
+                f"  {ws['branch'] or '(detached)':<28} {ws['short_sha']}  "
+                f"dirty={ws['dirty_count']:<3} vs main: {_c(outcome, m_color)}  ({wt['path']})"
+            )
+
+    # Local branches and merge-tree conflicts
+    branches = payload["branches"]
+    if branches:
+        br_hdr = f"LOCAL BRANCHES ({summary['branch_shown']}/{summary['branch_count']} newest, merge-tree vs main)"
+        print(f"\n{_c(br_hdr, '1')}")
+        for br in branches:
+            merge = br.get("merge_vs_default") or {}
+            outcome = merge.get("outcome", "—")
+            m_color = {"NO_CONFLICT": "32", "CONFLICT": "31", "UNKNOWN": "33"}.get(outcome, "90")
+            ab = f"+{br['ahead']}/-{br['behind']}" if not br["is_default"] else "default"
+            print(
+                f"  {br['name']:<28} {br['short_sha']}  {ab:<9} "
+                f"{_c(outcome, m_color):<14} {_fmt_age(br['age_seconds']):>4}  {br['subject']}"
+            )
+            for cpath in merge.get("conflicted_paths") or []:
+                print(f"      {_c('CONFLICT:', '31')} {cpath}")
+        if summary["branch_truncated"]:
+            print(_c("  (use --limit N or --all for more branches)", "90"))
+
+    return 0
+
+
+def _print_report_audit(result: dict[str, Any]) -> int:
+    if not result.get("ok"):
+        print(_c(f"ERROR: {result.get('error')}", "31"), file=sys.stderr)
+        return 2
+
+    verdict = result["verdict"]
+    v_color = {
+        "VERIFIED": "32",
+        "VERIFIED_WITH_WARNINGS": "33",
+        "CLAIM_MISMATCH": "31",
+        "NO_CLAIMS_FOUND": "90",
+    }.get(verdict, "0")
+
+    print(_c(f"REPORT: {result['report_path']}", "1"))
+    print(f"Comparison scope: {result['comparison_scope']}")
+    print(f"VERDICT: {_c(verdict, v_color)}\n")
+
+    if result["commits"]:
+        print(_c("COMMITS FROM THE REPORT", "1"))
+        for c in result["commits"]:
+            if not c["exists"]:
+                print(f"  {_c('[FAIL]', '31')} {c['claimed']} — DOES NOT EXIST in this repo")
+            elif not c["on_head"]:
+                print(
+                    f"  {_c('[WARN]', '33')} {c['claimed']} — exists, but is NOT on the current HEAD "
+                    f"({c['subject'] or '—'})"
+                )
+            else:
+                print(
+                    f"  {_c('[OK]  ', '32')} {c['claimed']} — on HEAD "
+                    f"({len(c['files'])} files: {c['subject'] or '—'})"
+                )
+        print()
+
+    if result["files_verified"]:
+        print(_c("FILES CONFIRMED IN GIT", "1"))
+        for item in result["files_verified"]:
+            suffix = f" (→ {item['matched_path']})" if item["match"] == "suffix" else ""
+            print(f"  {_c('[OK]  ', '32')} {item['claimed']}{suffix}")
+        print()
+
+    if result["files_not_touched"]:
+        print(_c("MENTIONED FILES NOT CHANGED IN SCOPE", "1"))
+        for item in result["files_not_touched"]:
+            if item["exists_in_repo"]:
+                print(f"  {_c('[INFO]', '33')} {item['claimed']} (exists in the repo, but was not touched)")
+            else:
+                print(f"  {_c('[FAIL]', '31')} {item['claimed']} (DOES NOT EXIST in the repo!)")
+        print()
+
+    if result["unreported_changes"]:
+        print(_c("UNREPORTED CHANGES (changed in Git, the agent did not mention them)", "1"))
+        for path in result["unreported_changes"]:
+            print(f"  {_c('[WARN]', '33')} {path}")
+        print()
+
+    return 1 if verdict == "CLAIM_MISMATCH" else 0
+
+
+def _print_brief(brief: dict[str, Any]) -> int:
+    counts = brief["counts"]
+    print(_c(f"DEVTRUTH OVERVIEW: {brief['repo_path']}", "1"))
+    print(
+        f"  Active items: {counts['total']}  |  "
+        f"{_c(str(counts['needs_attention']) + ' need attention', '31')}  |  "
+        f"{_c(str(counts['ready_for_review']) + ' ready for review', '32')}  |  "
+        f"{_c(str(counts['in_progress']) + ' in progress', '33')}  |  "
+        f"{_c(str(counts.get('merged', 0)) + ' merged', '34')}\n"
+    )
+    state_colors = {
+        "NEEDS_ATTENTION": "31",
+        "READY_FOR_REVIEW": "32",
+        "IN_PROGRESS": "33",
+        "IDLE": "90",
+        "MERGED": "34",
+        "LONG_LIVED": "90",
+    }
+    for it in brief["items"]:
+        key = f"[{it['task_key']}] " if it["task_key"] else ""
+        st = _c(it["state"], state_colors.get(it["state"], "0"))
+        print(f"{_c(key + it['title'], '1')}  ({st}, {_fmt_age(it['age_seconds'])} ago)")
+        print(f"  Branch:    {it['branch']} @ {it['head_sha']}" + (f"  | worktree: {it['worktree_path']}" if it["worktree_path"] else ""))
+        if it.get("live_agents"):
+            print("  Agents:    " + ", ".join(f"{a['agent']} {a['address']} ({a['status']})" for a in it["live_agents"]))
+        rk = it.get("risk") or {}
+        if rk.get("level") == "high":
+            print("  Risk:      " + _c("RISKY", "31") + " - " + "; ".join(rk["reasons"]))
+        ch = it.get("review_chain") or {}
+        if ch.get("steps"):
+            print("  Reviews:   " + "  ".join(("✓ " if st["done"] else "✗ ") + st["reviewer"] for st in ch["steps"]))
+        if it["task_file"]:
+            print(f"  Task:      {it['task_file']}")
+        g = it["git"]
+        merge_out = (g.get("merge_vs_default") or {}).get("outcome", "—")
+        print(
+            f"  Git:       {g['commit_count']} commit(s), {g['files_count']} files "
+            f"(+{g['insertions']}/-{g['deletions']}), dirty={g['dirty_count']}, merge={merge_out}"
+        )
+        if it["report"]:
+            rep = it["report"]
+            who = " / ".join(x for x in (rep.get("agent"), rep.get("model")) if x) or "—"
+            cc = it["cross_check"] or {}
+            print(f"  Report:    {rep['path']} ({who})  | cross-check: {cc.get('status', '—')}")
+        else:
+            print("  Report:    —")
+        print(f"  Summary:   {_c(it['developer_summary'], '36')}\n")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="devtruth",
+        description="Deterministic check of the real Git state versus the claims of AI agents.",
+    )
+    from devtruth import __version__
+
+    parser.add_argument("--version", action="version", version=f"devtruth {__version__}")
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    p_brief = sub.add_parser(
+        "brief", help="Unified overview per task: Task + Git + Worktree + Report."
+    )
+    p_brief.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_brief.add_argument("--limit", type=int, default=12, help="Number of newest items (default: 12).")
+    p_brief.add_argument("--json", action="store_true", help="Print strict JSON.")
+
+    p_ev = sub.add_parser(
+        "evidence", help="Evidence packet for one branch (plain text: facts + task + report)."
+    )
+    p_ev.add_argument("branch", help="Name of the local branch (e.g. feature/login-form).")
+    p_ev.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_ev.add_argument("--out", default=None, help="Write to a file instead of stdout.")
+
+    p_init = sub.add_parser(
+        "init", help="Inspect the project and propose `.devtruth/config.json` (writes nothing without --write)."
+    )
+    p_init.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_init.add_argument("--write", action="store_true", help="Write the proposal to .devtruth/config.json.")
+    p_init.add_argument("--force", action="store_true", help="Overwrite an existing config.json.")
+    p_init.add_argument("--suggest", action="store_true", help="Print text you can add to CLAUDE.md/AGENTS.md for your agents.")
+
+    p_sum = sub.add_parser(
+        "summarize", help="Summary for the developer: evidence packet -> chosen model -> summary check."
+    )
+    p_sum.add_argument("branch", help="Name of the local branch.")
+    p_sum.add_argument("--model", required=True, help="`claude`, `codex`, `claude:model-name` or a custom one from models.json.")
+    p_sum.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_sum.add_argument("--timeout", type=int, default=240, help="Model timeout in seconds (default: 240).")
+    p_sum.add_argument("--dry-run", action="store_true", help="Do not call the model; print the command and the packet size.")
+    p_sum.add_argument("--json", action="store_true", help="Print strict JSON.")
+
+    p_models = sub.add_parser("models", help="List the models that `summarize` can call.")
+    p_models.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+
+    p_status = sub.add_parser("status", help="State of the repo, worktrees, branches, conflicts and stamp.")
+    p_status.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_status.add_argument("--limit", type=int, default=15, help="How many of the newest branches/worktrees to check (default: 15).")
+    p_status.add_argument("--all", action="store_true", help="Check all branches and worktrees (slower on large repos).")
+    p_status.add_argument("--json", action="store_true", help="Print strict JSON.")
+
+    p_report = sub.add_parser(
+        "check-report", help="Mechanically check a Markdown report against Git."
+    )
+    p_report.add_argument("report", help="Path to the Markdown report.")
+    p_report.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_report.add_argument(
+        "--base", default=None, help="Optional base branch/ref for the diff comparison (e.g. main)."
+    )
+    p_report.add_argument("--json", action="store_true", help="Print strict JSON.")
+
+    p_verify = sub.add_parser(
+        "verify", help="Run a verification command and record a deterministic stamp for HEAD."
+    )
+    p_verify.add_argument("--cmd", required=True, help='Verification command (e.g. "pytest -q").')
+    p_verify.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_verify.add_argument("--timeout", type=int, default=600, help="Timeout in seconds (default: 600).")
+    p_verify.add_argument("--json", action="store_true", help="Print strict JSON.")
+
+    p_ui = sub.add_parser("ui", help="Start a light local Web GUI in the browser (read-only).")
+    p_ui.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_ui.add_argument("--port", type=int, default=8765, help="Port on 127.0.0.1 (default: 8765).")
+    p_ui.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically.")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command is None:  # `devtruth` without a command: open the web page for the project you are in
+        args = build_parser().parse_args(["ui"])
+    repo = Path(args.repo).resolve()
+
+    if args.command == "brief":
+        brief = collect_work_items(repo, limit=args.limit)
+        if args.json:
+            print(json.dumps(brief, indent=2, ensure_ascii=False))
+            return 0
+        return _print_brief(brief)
+
+    if args.command == "evidence":
+        from devtruth.evidence import build_evidence
+
+        try:
+            text = build_evidence(repo, args.branch)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8")
+            print(f"Written: {args.out} ({len(text)} characters)")
+        else:
+            print(text)
+        return 0
+
+    if args.command == "init":
+        from devtruth.config import agent_snippet, detect_config
+
+        cfg, notes = detect_config(repo)
+        print(json.dumps(cfg, indent=2, ensure_ascii=False))
+        for note in notes:
+            print(f"  ! {note}", file=sys.stderr)
+        if args.suggest:
+            print("\n--- proposal for CLAUDE.md / AGENTS.md (not written automatically) ---\n" + agent_snippet(cfg))
+        if args.write:
+            target = repo / ".devtruth" / "config.json"
+            if target.exists() and not args.force:
+                print(f"ERROR: {target} already exists (use --force to overwrite).", file=sys.stderr)
+                return 2
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(f"Written: {target}", file=sys.stderr)
+        return 0
+
+    if args.command == "models":
+        from devtruth.summarize import available_models, is_installed
+
+        for m in available_models(repo):
+            mark = "installed" if is_installed(m) else "NOT installed"
+            print(f"{m.name:10} {mark:16} [{m.source}] {' '.join(m.argv)}  {m.note}")
+        return 0
+
+    if args.command == "summarize":
+        from devtruth.evidence import build_evidence
+        from devtruth.summarize import resolve_model, summarize
+
+        try:
+            if args.dry_run:
+                _, argv = resolve_model(repo, args.model)
+                package = build_evidence(repo, args.branch)
+                print(f"Command: {' '.join(argv)}\nPacket: {len(package)} characters, goes to stdin (nothing is sent in a dry run).")
+                return 0
+            result = summarize(repo, args.branch, args.model, timeout=args.timeout)
+        except (ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print(result["summary"])
+            print("\n--- SUMMARY CHECK (mechanical, devtruth) ---")
+            if result["problems"]:
+                for pr in result["problems"]:
+                    print(f"  ! {pr}")
+            else:
+                print("  OK: all [F<n>] labels exist, no invented files or commits.")
+        return 1 if result["problems"] else 0
+
+    if args.command == "status":
+        limit = None if args.all else args.limit
+        payload = collect_status_payload(repo, limit=limit)
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0 if payload["state"]["observation_ok"] else 2
+        return _print_status(payload)
+
+    if args.command == "check-report":
+        result = audit_report(repo, Path(args.report), base_ref=args.base)
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0 if result.get("ok") and result.get("verdict") != "CLAIM_MISMATCH" else 1
+        return _print_report_audit(result)
+
+    if args.command == "verify":
+        stamp = run_verify_and_stamp(repo, command=args.cmd, timeout=args.timeout)
+        if args.json:
+            print(json.dumps(stamp, indent=2, ensure_ascii=False))
+        else:
+            badge = _c("PASS", "32") if stamp["passed"] else _c("FAIL", "31")
+            print(
+                f"VERIFY [{badge}] exit={stamp['exit_code']} ({stamp['duration_seconds']}s) "
+                f"@ {stamp['short_sha']}"
+            )
+            if stamp["tree_mutated_during_run"]:
+                print(_c("WARNING: the working tree changed while the command was running!", "33"))
+            if stamp["output_tail"]:
+                print("\n--- output (tail) ---")
+                print(stamp["output_tail"][-1200:])
+        return 0 if stamp["passed"] else 1
+
+    if args.command == "ui":
+        from devtruth.web_ui import serve_ui
+
+        return serve_ui(repo, port=args.port, open_browser=not args.no_browser)
+
+    return 2

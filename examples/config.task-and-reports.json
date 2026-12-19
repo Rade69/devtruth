@@ -1,0 +1,11 @@
+{
+  "default_branch": "main",
+  "task_globs": ["docs/agent-tasks/*.md"],
+  "report_globs": ["agent_reports/**/*.md"],
+  "task_key_pattern": "\\b(T-\\d+[A-Z]?)\\b",
+  "require_work_status": false,
+  "rule_files": ["AGENTS.md", "CLAUDE.md"],
+  "review_chain": ["claude", "codex"],
+  "risk_files_threshold": 40,
+  "risk_paths": ["migrations/*", "app/Auth/*"]
+}
