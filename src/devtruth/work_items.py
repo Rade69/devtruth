@@ -27,6 +27,7 @@ from devtruth.git_truth import (
 from devtruth.herdr import assign_to_worktrees, live_terminals
 from devtruth.config import ProjectConfig, load_config
 from devtruth.report_audit import extract_claimed_commits, extract_claimed_paths
+from devtruth.test_evidence import collect_test_evidence
 from devtruth.verify_stamp import read_verify_stamp
 
 def _branch_hint_re(cfg: ProjectConfig) -> re.Pattern[str]:
@@ -537,6 +538,22 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
     if stale:
         issues.append("the review does not mention the latest commit of the branch: " + ", ".join(stale))
 
+    te = item.get("test_evidence") or {}
+    te_level = te.get("level", "NONE")
+    if te_level in ("FRESH_PASS", "FRESH_FAIL", "STALE") and te.get("sources"):
+        top = te["sources"][0]
+        count = f"{top['total']} {top['unit']}" if not top["unknown_total"] else "an unknown number of tests"
+        cover = (f", covering {top['changed_tests_covered']}/{top['changed_tests_total']} changed test files"
+                 if top["changed_tests_total"] else "")
+        if te_level == "FRESH_PASS":
+            facts.append(f"test run recorded after the last change: {count}, {top['failed']} failed{cover}")
+        elif te_level == "FRESH_FAIL":
+            issues.append(f"the recorded test run has failures ({top['failed']} of {count}){cover}")
+        else:
+            issues.append("test results are older than the last code change (tests not re-run since)")
+    elif git["commit_count"] > 0 and te_level == "NONE":
+        facts.append("no trace of an executed test run")
+
     vf = verify["freshness"]
     if vf == "FRESH_PASS":
         facts.append("verify PASS (fresh)")
@@ -561,6 +578,7 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
     elif (
         merge_outcome == "CONFLICT"
         or vf == "FRESH_FAIL"
+        or te_level == "FRESH_FAIL"
         or (cross and cross["status"] == "CLAIM_MISMATCH")
     ):
         state = "NEEDS_ATTENTION"
@@ -815,6 +833,15 @@ def collect_work_items(
         if not i["git"].get("long_lived") and not i["git"].get("merged") and i["git"]["commit_count"] > 0
     ]
     for item in items:
+        wt = item.get("worktree_path")
+        item["test_evidence"] = (
+            {"level": "NONE", "sources": [], "reason": "Not applicable."}
+            if item["git"].get("long_lived") or item["git"].get("merged")
+            else collect_test_evidence(
+                Path(wt) if wt else None, item["branch"], item["git"]["files"],
+                item["git"].get("dirty_sample") or [], cfg.test_markers, cfg.test_result_globs,
+            )
+        )
         item["risk"] = _assess_risk(item, peers, cfg)
         item["review_chain"] = _assess_review_chain(item, cfg)
         state, summary_text = _build_developer_summary(item)

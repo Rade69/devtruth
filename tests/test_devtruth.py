@@ -509,5 +509,35 @@ class DevTruthTests(unittest.TestCase):
             self.assertEqual(item["review_chain"]["missing"], [])
 
 
+    def test_test_evidence_from_traces_without_rerunning(self) -> None:
+        import os
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            _git(repo, "checkout", "-b", "feature/t")
+            (repo / "tests").mkdir(exist_ok=True)
+            (repo / "tests" / "test_calc.py").write_text("def test_a():\n    pass\n")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "Add calc test")
+            self.assertEqual(collect_work_items(repo, branches=["feature/t"])["items"][0]["test_evidence"]["level"], "NONE")
+            junit = repo / "junit.xml"
+            junit.write_text(
+                '<testsuites><testsuite name="s"><testcase classname="tests.test_calc" name="test_a" file="tests/test_calc.py"/>'
+                '<testcase classname="tests.test_calc" name="test_b"><failure message="x"/></testcase></testsuite></testsuites>'
+            )
+            te = collect_work_items(repo, branches=["feature/t"])["items"][0]["test_evidence"]
+            self.assertEqual(te["level"], "FRESH_FAIL")
+            self.assertEqual((te["sources"][0]["total"], te["sources"][0]["failed"]), (2, 1))
+            self.assertEqual(te["sources"][0]["changed_tests_covered"], 1)
+            item = collect_work_items(repo, branches=["feature/t"])["items"][0]
+            self.assertEqual(item["state"], "NEEDS_ATTENTION")
+            self.assertIn("test run has failures", item["developer_summary"])
+            old = time.time() - 7 * 86400
+            os.utime(junit, (old, old))
+            te = collect_work_items(repo, branches=["feature/t"])["items"][0]["test_evidence"]
+            self.assertEqual(te["level"], "STALE")
+            self.assertIn("Test trace `junit.xml`", build_evidence(repo, "feature/t"))
+
+
 if __name__ == "__main__":
     unittest.main()

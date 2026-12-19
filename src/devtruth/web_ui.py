@@ -476,6 +476,12 @@ HTML_PAGE = """<!doctype html>
               ${unrepList}
             </div>
 
+            ${(it.test_evidence && it.test_evidence.sources && it.test_evidence.sources.length) ? (() => {
+              const te = it.test_evidence, s = te.sources[0];
+              const cls = te.level === "FRESH_PASS" ? "ok" : (te.level === "FRESH_FAIL" ? "fail" : "warn");
+              return `<div class="meta-k">Test run</div><div>${badge(te.level, cls)} <span class="muted">${s.unknown_total ? "tests" : s.total + " " + esc(s.unit)}, ${s.failed} failed · <span class="mono">${esc(s.path)}</span> · ${ageFmt(s.age_seconds)} ago · read from disk, not re-run</span></div>`;
+            })() : ""}
+
             <div class="meta-k">Verification</div>
             <div>${badge(vf, vfCls)} <span class="muted">${esc(it.verify.reason)}</span></div>
           </div>

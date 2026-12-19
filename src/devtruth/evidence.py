@@ -181,6 +181,18 @@ def build_evidence(
     if not chain.get("steps") and item.get("reviews"):
         fact("Review reports found: " + ", ".join(f"`{r['path']}`" for r in item["reviews"][:4]) + ".")
 
+    te = item.get("test_evidence") or {}
+    if te.get("sources"):
+        for s in te["sources"][:3]:
+            total = "an unknown number of tests" if s["unknown_total"] else f"{s['total']} {s['unit']}"
+            when = "after" if s["after_last_change"] else "BEFORE"
+            cover = (f"; mentions {s['changed_tests_covered']}/{s['changed_tests_total']} of the changed test files"
+                     if s["changed_tests_total"] else "")
+            fact(f"Test trace `{s['path']}` ({s['kind']}): {total}, {s['failed']} failed, written {when} the last "
+                 f"change of the branch{cover}. Read from disk, the tests were not re-run.")
+    else:
+        fact(f"No trace of an executed test run was found ({te.get('reason', 'no worktree')}).")
+
     fresh = verify["freshness"]
     stamp = verify.get("stamp") or {}
     if fresh in ("FRESH_PASS", "FRESH_FAIL"):

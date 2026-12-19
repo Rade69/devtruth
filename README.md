@@ -41,8 +41,23 @@ Stop the web page with `Ctrl+C`. Another port: `devtruth ui --port 8766`.
 
 ## What it does NOT do
 - It does not judge whether a task is **done** or whether the code is good. It shows facts and disagreements; the decision is yours.
-- It does not run tests. If tests are not proven in the report or its traces, it says the result is not known.
+- It does not run tests (except the optional `devtruth verify`). It reads the traces that test runners leave behind; with no trace it says the result is not known.
 - The model summary is an interpretation of facts, not a verdict. The mechanical check catches invented references, not wrong interpretation.
+
+## Proof that tests were run (without running them again)
+
+Test runners leave traces on disk, and `devtruth` only reads them: JUnit XML (`junit*.xml`, `test-results/`, `build/test-results/`),
+Vitest (`node_modules/.vite/vitest/**/results.json`), the PHPUnit/Pest result cache and the pytest cache. Each card shows
+`FRESH_PASS`, `FRESH_FAIL`, `STALE` or no trace, with the number of tests and failures, and whether the trace mentions the test files the
+branch changed.
+
+- `FRESH`: the trace was written after the last change of the branch (latest commit and any uncommitted file).
+- `STALE`: the code changed after the tests ran, so the result says nothing about the current code.
+- No trace is not a failure. It only means the tool cannot tell.
+
+Honest limit: a file's modification time can be faked, and a partial run overwrites a full one. This is evidence that a runner wrote
+results, not a proof. Add your own locations with `test_result_globs` (JUnit XML). Agents can leave a trace explicitly, e.g.
+`pest --log-junit agent_reports/junit-T-12.xml` or `pytest --junitxml=junit.xml`.
 
 ## Commands
 
@@ -76,6 +91,7 @@ All commands accept `--repo <path>` (default: the current folder).
 | `summary_language` | language the model should write the summary in (default: `English`) |
 | `branch_hint_words` | words that introduce a branch name in task/report text (default: `["Branch"]`) |
 | `review_words` | words in a file name that mark a review report (default: `["review"]`) |
+| `test_result_globs` | extra JUnit XML locations to read as test traces |
 | `test_markers`, `pr_draft_prefix`, `verify_cmd` | test detection, PR draft file prefix, command for the stamp |
 
 For a team that writes in another language, set for example `"summary_language": "German"`, `"branch_hint_words": ["Zweig", "Branch"]`,

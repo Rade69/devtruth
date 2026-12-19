@@ -280,6 +280,10 @@ def _print_brief(brief: dict[str, Any]) -> int:
         ch = it.get("review_chain") or {}
         if ch.get("steps"):
             print("  Reviews:   " + "  ".join(("✓ " if st["done"] else "✗ ") + st["reviewer"] for st in ch["steps"]))
+        te = it.get("test_evidence") or {}
+        if te.get("sources"):
+            s0 = te["sources"][0]
+            print(f"  Tests:     {te['level']}: {s0['total']} {s0['unit']}, {s0['failed']} failed ({s0['path']}); not re-run")
         if it["task_file"]:
             print(f"  Task:      {it['task_file']}")
         g = it["git"]
