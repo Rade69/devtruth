@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -151,7 +152,7 @@ def _link(dest: Path, source_root: Path, names: list[str]) -> tuple[list[str], l
 
 def _run(cmd: str, cwd: Path, junit: Path, timeout: int) -> dict[str, Any]:
     started = time.monotonic()
-    shell_cmd = cmd.replace("{junit}", str(junit))
+    shell_cmd = cmd.replace("{junit}", shlex.quote(str(junit)))
     try:
         proc = subprocess.run(shell_cmd, cwd=str(cwd), shell=True, capture_output=True, text=True,
                               timeout=timeout, check=False, stdin=subprocess.DEVNULL)
