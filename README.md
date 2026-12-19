@@ -46,7 +46,7 @@ Stop the web page with `Ctrl+C`. Another port: `devtruth ui --port 8766`.
 
 ## Proof that tests were run (without running them again)
 
-Test runners leave traces on disk, and `devtruth` only reads them: JUnit XML (`junit*.xml`, `test-results/`, `build/test-results/`),
+Test runners leave traces on disk, and `devtruth` only reads them: JUnit XML (`junit*.xml`, `.devtruth/junit*.xml`, `test-results/`, `build/test-results/`),
 Vitest (`node_modules/.vite/vitest/**/results.json`), the PHPUnit/Pest result cache and the pytest cache. Each card shows
 `FRESH_PASS`, `FRESH_FAIL`, `STALE` or no trace, with the number of tests and failures, and whether the trace mentions the test files the
 branch changed.
@@ -57,7 +57,8 @@ branch changed.
 
 Honest limit: a file's modification time can be faked, and a partial run overwrites a full one. This is evidence that a runner wrote
 results, not a proof. Add your own locations with `test_result_globs` (JUnit XML). Agents can leave a trace explicitly, e.g.
-`pest --log-junit agent_reports/junit-T-12.xml` or `pytest --junitxml=junit.xml`.
+`pest --log-junit .devtruth/junit.xml` or `pytest --junitxml=.devtruth/junit.xml` (`.devtruth/` is per worktree and normally git-ignored,
+so the trace belongs to exactly one branch and cannot be committed by accident).
 
 ## Commands
 

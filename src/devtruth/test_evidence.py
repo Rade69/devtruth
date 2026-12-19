@@ -25,9 +25,9 @@ from devtruth.git_truth import run_git
 # (kind, glob relative to the worktree)
 _DEFAULT_SOURCES: list[tuple[str, str]] = [
     ("junit", "junit*.xml"),
+    ("junit", ".devtruth/junit*.xml"),
     ("junit", "test-results/**/*.xml"),
     ("junit", "build/test-results/**/*.xml"),
-    ("junit", "agent_reports/**/junit*.xml"),
     ("vitest", "node_modules/.vite/vitest/**/results.json"),
     ("phpunit", ".phpunit.result.cache"),
     ("phpunit", ".phpunit.cache/test-results"),
