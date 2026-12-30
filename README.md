@@ -102,7 +102,9 @@ only as good as the tests: it shows these tests, in this environment, not that t
 | `devtruth` / `devtruth ui` | web page for the project you are in |
 | `devtruth brief` | the same overview in the terminal (`--json` for machine output) |
 | `devtruth status` | state of the repo, worktrees, branches and conflicts |
-| `devtruth check-report <file>` | check one Markdown report against its branch in Git (`--branch`, `--base`; recognizes cherry-picked commits) |
+| `devtruth check-report <file>` | check one Markdown report against its branch in Git (`--branch`, `--base`, `--exit-code`; recognizes cherry-picked commits) |
+| `devtruth gate <T-NN\|branch>` | pre-transfer gate (`READY` / `READY_WITH_NOTES` / `NOT_READY`, exit `0`/`1`/`2`, `--json`) |
+| `devtruth review-brief <T-NN\|branch>` | plain-text briefing packet for an independent reviewer (no model) |
 | `devtruth evidence <branch>` | evidence packet for a branch (plain text: facts + task + report) |
 | `devtruth summarize <branch> --model claude` | summary via the chosen model + mechanical check |
 | `devtruth models` | models that `summarize` can call |
@@ -124,7 +126,10 @@ All commands accept `--repo <path>` (default: the current folder).
 | `task_key_pattern` | regex for a task key in a file name/title (e.g. `T-433`, `V1-05A`) |
 | `require_work_status` | require `work_status` in the report front matter |
 | `rule_files`, `rule_sections` | files with project rules (e.g. `AGENTS.md`) and a regex of headings that go into the evidence packet |
-| `risk_files_threshold`, `risk_paths` | file-count threshold and sensitive paths (fnmatch) for the risk flag |
+| `risk_files_threshold`, `risk_paths`, `risk_exclude` | file-count threshold, sensitive paths (fnmatch), and excluded paths that never trigger risk |
+| `report_ignore_globs` | globs excluded from the "report does not mention N of M files" warning (default: `[]`) |
+| `diff_rules` | list of `{id, pattern, paths?, target?, severity: info\|warn\|block, message}` checked on added diff lines / paths |
+| `known_failures` | list of test names or glob patterns treated as known baseline failures (shown, not hidden; only new failures cause `FRESH_FAIL`) |
 | `review_chain` | e.g. `["claude", "codex"]`: who must review a risky task (a report of type `review`) |
 | `reviewers` | regex list of qualifying reviewer agent names (e.g. `["^pi-\\d+$", "^agy-\\d+$", "^claude$", "^codex$"]`) |
 | `review_independent` | only count a review if its agent differs from the implementation agent (default: `true`) |
@@ -147,10 +152,29 @@ Example for a cherry-pick workflow with independent agent reviews and implemente
 {
   "default_branch": "dev",
   "base_branch": "integration",
+  "risk_exclude": ["*/CONTEXT.md", "docs/*", "lang/*"],
+  "report_ignore_globs": ["lang/*", "*/CONTEXT.md", "tests/*"],
+  "known_failures": ["tests/Feature/Tenant/Authorization/*"],
   "reviewers": ["^pi-\\d+$", "^agy-\\d+$", "^claude$", "^codex$"],
   "review_independent": true
 }
 ```
+
+Default `diff_rules` check added lines (and new/modified file paths for `secret-file`) for:
+- `.env` / `auth.json` (`block`, `target: "path"`, excludes `.env.example`/`.env.testing`/`.env.dist`/`.env.sample`),
+- `Log::` calls with variables containing `query`, `text`, or `body` (`warn`),
+- destructive commands (`migrate:fresh`, `app:flush-local`, `DROP DATABASE`, `git push --force`, `reset --hard`, `block`),
+- IBAN / 13-digit JIB patterns in tests or fixtures (`warn`).
+
+### Before handing over (agent self-check)
+
+Before handing off a task report, agents can run:
+
+```bash
+devtruth check-report agent_reports/<your-report>.md --exit-code
+```
+
+With `--exit-code`, exit code is `0` only for `VERIFIED` or `VERIFIED_WITH_WARNINGS` with a resolved branch; otherwise `1` (`CLAIM_MISMATCH`, `BRANCH_UNKNOWN`, `NO_CLAIMS_FOUND`), with a `HOW TO FIX` list showing what to correct.
 
 `.devtruth/ignore`: one `fnmatch` branch-name pattern per line; matching branches are not shown (e.g. long-lived `local-*`).
 Consider adding `.devtruth/` to your global ignore: `echo ".devtruth/" >> ~/.config/git/ignore`.

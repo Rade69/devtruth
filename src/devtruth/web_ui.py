@@ -504,10 +504,19 @@ HTML_PAGE = """<!doctype html>
               ${unrepList}
             </div>
 
+            ${(it.diff_findings_summary && (it.diff_findings_summary.block || it.diff_findings_summary.warn)) ? `<div class="meta-k">Diff rules</div><div>
+              ${it.diff_findings_summary.block ? badge(it.diff_findings_summary.block + " block", "fail") + " " : ""}
+              ${it.diff_findings_summary.warn ? badge(it.diff_findings_summary.warn + " warn", "warn") : ""}
+              <span class="muted">${esc((it.diff_findings || []).slice(0, 3).map(f => f.id + " @ " + f.file).join("; "))}</span>
+            </div>` : ""}
+
             ${(it.test_evidence && it.test_evidence.sources && it.test_evidence.sources.length) ? (() => {
               const te = it.test_evidence, s = te.sources[0];
               const cls = te.level === "FRESH_PASS" ? "ok" : (te.level === "FRESH_FAIL" ? "fail" : "warn");
-              return `<div class="meta-k">Test run</div><div>${badge(te.level, cls)} <span class="muted">${s.unknown_total ? "tests" : s.total + " " + esc(s.unit)}, ${s.failed} failed · <span class="mono">${esc(s.path)}</span> · ${ageFmt(s.age_seconds)} ago · read from disk, not re-run</span></div>`;
+              const kf = te.known_failed ?? s.known_failed ?? 0;
+              const nf = te.new_failed ?? s.new_failed ?? s.failed ?? 0;
+              const ftxt = kf ? `${kf} known, ${nf} new failed` : `${s.failed} failed`;
+              return `<div class="meta-k">Test run</div><div>${badge(te.level, cls)} <span class="muted">${s.unknown_total ? "tests" : s.total + " " + esc(s.unit)}, ${esc(ftxt)} · <span class="mono">${esc(s.path)}</span> · ${ageFmt(s.age_seconds)} ago · read from disk, not re-run</span></div>`;
             })() : ""}
 
             <div class="meta-k">Verification</div>

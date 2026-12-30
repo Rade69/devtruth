@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from devtruth.config import ProjectConfig, branch_hint_re, load_config
+from devtruth.config import ProjectConfig, branch_hint_re, load_config, matches_any_glob
 from devtruth.git_truth import (
     TransferCache,
     check_commit_transfer,
@@ -126,6 +126,45 @@ def extract_claimed_paths(text: str, self_rel_path: str | None = None) -> list[s
             seen.add(raw)
             found.append(raw)
     return found
+
+
+_FOLDER_TOKEN_RE = re.compile(
+    r"(?:"
+    r"`((?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/?)`"
+    r"|(?<![A-Za-z0-9_./-])((?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/)"
+    r")"
+)
+
+
+def extract_claimed_folders(text: str) -> list[str]:
+    """Extract folder paths mentioned in a report (e.g. `app/Agent/Library/` or `tests/Unit/Agent/Library`)."""
+    cleaned = _URL_RE.sub(" ", text)
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _FOLDER_TOKEN_RE.finditer(cleaned):
+        raw = (match.group(1) or match.group(2) or "").removeprefix("./").rstrip("/")
+        if not raw or raw in (".", ".."):
+            continue
+        if "/" not in raw and not (match.group(2) or match.group(1) or "").endswith("/"):
+            continue
+        if raw.split("/", 1)[0] in ("tmp", "home", "usr", "etc", "var"):
+            continue
+        if Path(raw).suffix.lower() in _KNOWN_EXTENSIONS:
+            continue
+        if raw not in seen:
+            seen.add(raw)
+            found.append(raw)
+    return found
+
+
+def path_covered_by_folders(path: str, folders: list[str]) -> bool:
+    """True if `path` lies underneath any mentioned folder (exact prefix match on `/` boundary)."""
+    norm = path.replace("\\", "/").lstrip("./")
+    for folder in folders:
+        f = folder.replace("\\", "/").strip("./").rstrip("/")
+        if f and norm.startswith(f + "/"):
+            return True
+    return False
 
 
 def _verify_commit(
@@ -424,7 +463,14 @@ def audit_report(
                 }
             )
 
-    unreported_changes = sorted(actual_touched - matched_actual)
+    claimed_folders = extract_claimed_folders(text)
+    for p in list(actual_touched):
+        if p not in matched_actual and path_covered_by_folders(p, claimed_folders):
+            matched_actual.add(p)
+
+    raw_unreported = sorted(actual_touched - matched_actual)
+    unreported_ignored = [p for p in raw_unreported if matches_any_glob(p, cfg.report_ignore_globs)]
+    unreported_changes = [p for p in raw_unreported if not matches_any_glob(p, cfg.report_ignore_globs)]
 
     # Deterministic verdict
     if not claimed_commits and not claimed_paths:
@@ -438,6 +484,44 @@ def audit_report(
     else:
         verdict = "VERIFIED"
 
+    action_items: list[str] = []
+    if target_branch is None:
+        action_items.append(
+            "BRANCH_UNKNOWN: add `- Branch: \\`<branch>\\`` to the report or pass `--branch <branch>`."
+        )
+    if missing_commits:
+        shas = ", ".join(c["claimed"] for c in missing_commits[:5])
+        action_items.append(
+            f"Missing commit(s) ({shas}): replace with real SHAs from `git log --oneline` or remove typos."
+        )
+    if off_head_commits:
+        shas = ", ".join(c["claimed"] for c in off_head_commits[:5])
+        action_items.append(
+            f"Commit(s) not on `{target_ref}` ({shas}): verify the branch name or note if they were rewritten/rebased."
+        )
+    missing_files = [f["claimed"] for f in files_not_touched if not f["exists_in_repo"]]
+    if missing_files:
+        action_items.append(
+            f"Nonexistent file(s) ({', '.join(missing_files[:5])}): fix typo or remove paths that do not exist."
+        )
+    untouched_files = [f["claimed"] for f in files_not_touched if f["exists_in_repo"]]
+    if untouched_files:
+        action_items.append(
+            f"Mentioned but untouched in scope ({', '.join(untouched_files[:5])}): clarify they were only read/referenced, not changed."
+        )
+    if unreported_changes:
+        action_items.append(
+            f"Unreported change(s) ({len(unreported_changes)}): mention these files or their folder in the report, "
+            f"e.g. {', '.join(unreported_changes[:5])}."
+        )
+    if verdict == "NO_CLAIMS_FOUND":
+        action_items.append("No commits or file paths found: list the branch commits and changed file paths.")
+    if likely_transferred_commits:
+        shas = ", ".join(c["claimed"] for c in likely_transferred_commits[:5])
+        action_items.append(
+            f"Likely transferred commit(s) ({shas}): patch differs from `{target_ref}` (matched by subject only); confirm manually."
+        )
+
     return {
         "ok": True,
         "repo_path": str(repo),
@@ -449,6 +533,7 @@ def audit_report(
         "warnings": warnings,
         "comparison_scope": comparison_scope,
         "verdict": verdict,
+        "action_items": action_items,
         "summary": {
             "commits_claimed": len(claimed_commits),
             "commits_valid": len(valid_commits),
@@ -460,6 +545,7 @@ def audit_report(
             "files_verified": len(files_verified),
             "files_not_touched": len(files_not_touched),
             "unreported_changes": len(unreported_changes),
+            "unreported_ignored": len(unreported_ignored),
         },
         "commits": commit_results,
         "files_verified": files_verified,

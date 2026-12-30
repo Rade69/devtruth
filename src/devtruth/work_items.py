@@ -28,8 +28,14 @@ from devtruth.git_truth import (
     run_git,
 )
 from devtruth.herdr import assign_to_worktrees, live_terminals
-from devtruth.config import ProjectConfig, branch_hint_re, load_config
-from devtruth.report_audit import extract_claimed_commits, extract_claimed_paths
+from devtruth.config import ProjectConfig, branch_hint_re, load_config, matches_any_glob
+from devtruth.diff_rules import scan_diff_rules, summarize_diff_findings
+from devtruth.report_audit import (
+    extract_claimed_commits,
+    extract_claimed_folders,
+    extract_claimed_paths,
+    path_covered_by_folders,
+)
 from devtruth.prove import read_proof
 from devtruth.test_evidence import collect_test_evidence, extract_test_claims, judge_test_claims
 from devtruth.verify_stamp import read_verify_stamp
@@ -275,6 +281,7 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[
                 ),
                 "claimed_commits": extract_claimed_commits(text, repo_path),
                 "claimed_paths": extract_claimed_paths(text, self_rel_path=rel),
+                "claimed_folders": extract_claimed_folders(text),
                 "test_claims": extract_test_claims(text, cfg.test_claim_patterns),
                 "mtime": mtime,
             }
@@ -394,6 +401,7 @@ def _cross_check_report_on_branch(
     branch_files: list[str],
     dirty_files: list[str],
     task_file: str | None = None,
+    ignore_globs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Check the commits and files from a report against a SPECIFIC branch (not the main checkout)."""
     commits_checked: list[dict[str, Any]] = []
@@ -437,9 +445,17 @@ def _cross_check_report_on_branch(
                 matched_actual.add(suffix_hits[0])
                 files_verified += 1
 
+    claimed_folders = report.get("claimed_folders") or []
+    for p in list(actual_set):
+        if p not in matched_actual and path_covered_by_folders(p, claimed_folders):
+            matched_actual.add(p)
+
     # If the agent gave no full paths, do not report everything as "unreported" when the file count is large;
     # but always show the exact number of files really changed on the branch.
-    unreported = sorted(actual_set - matched_actual) if report["claimed_paths"] else []
+    raw_unreported = sorted(actual_set - matched_actual) if report["claimed_paths"] else []
+    ig_pats = ignore_globs or []
+    unreported = [p for p in raw_unreported if not matches_any_glob(p, ig_pats)]
+    unreported_ignored = len(raw_unreported) - len(unreported)
 
     missing_commits = [c for c in commits_checked if not c["exists"]]
     off_branch_commits = [c for c in commits_checked if c["exists"] and not c["on_branch"]]
@@ -460,6 +476,7 @@ def _cross_check_report_on_branch(
         "commits": commits_checked,
         "files_verified": files_verified,
         "unreported_count": len(unreported),
+        "unreported_ignored": unreported_ignored,
         "unreported_sample": unreported[:8],
     }
 
@@ -500,7 +517,11 @@ def _assess_risk(item: dict[str, Any], peers: list[int], cfg: ProjectConfig) -> 
         return {"level": "n/a", "files": n, "areas": len(areas), "reasons": [], "rank_text": None}
     if cfg.risk_files_threshold is not None and n >= cfg.risk_files_threshold:
         reasons.append(f"{n} files (threshold {cfg.risk_files_threshold})")
-    sensitive = [f for f in files if any(fnmatch.fnmatchcase(f, pat) for pat in cfg.risk_paths)]
+    sensitive = [
+        f
+        for f in files
+        if matches_any_glob(f, cfg.risk_paths) and not matches_any_glob(f, cfg.risk_exclude)
+    ]
     if sensitive:
         reasons.append(f"touches sensitive paths ({len(sensitive)}), e.g. {sensitive[0]}")
     rank_text = None
@@ -690,14 +711,25 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
         count = f"{top['total']} {top['unit']}" if not top["unknown_total"] else "an unknown number of tests"
         cover = (f", covering {top['changed_tests_covered']}/{top['changed_tests_total']} changed test files"
                  if top["changed_tests_total"] else "")
+        known_f = te.get("known_failed", top.get("known_failed", 0))
+        new_f = te.get("new_failed", top.get("new_failed", top["failed"]))
+        fail_txt = (
+            f"{known_f} known, {new_f} new failed" if known_f else f"{top['failed']} failed"
+        )
         if te_level == "FRESH_PASS":
-            facts.append(f"test run recorded after the last change: {count}, {top['failed']} failed{cover}")
+            facts.append(f"test run recorded after the last change: {count}, {fail_txt}{cover}")
         elif te_level == "FRESH_FAIL":
-            issues.append(f"the recorded test run has failures ({top['failed']} of {count}){cover}")
+            issues.append(f"the recorded test run has failures ({fail_txt} of {count}){cover}")
         else:
             issues.append("test results are older than the last code change (tests not re-run since)")
     elif git["commit_count"] > 0 and te_level == "NONE":
         facts.append("no trace of an executed test run")
+
+    df_sum = item.get("diff_findings_summary") or {}
+    if df_sum.get("block"):
+        issues.append(f"diff rules: {df_sum['block']} block hit(s)")
+    elif df_sum.get("warn"):
+        facts.append(f"diff rules: {df_sum['warn']} warning(s)")
 
     tc = item.get("test_claim_check") or {}
     if tc.get("verdict") in ("CONTRADICTED", "COUNT_DIFFERS", "STALE_EVIDENCE"):
@@ -744,6 +776,7 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
         merge_outcome == "CONFLICT"
         or vf == "FRESH_FAIL"
         or te_level == "FRESH_FAIL"
+        or df_sum.get("block", 0) > 0
         or tc.get("verdict") in ("CONTRADICTED", "STALE_EVIDENCE")
         or (cross and cross["status"] == "CLAIM_MISMATCH")
     ):
@@ -932,6 +965,7 @@ def collect_work_items(
                 diff_info["files"],
                 dirty_files,
                 task_file=task["path"] if task else None,
+                ignore_globs=cfg.report_ignore_globs,
             )
             if impl_report
             else None
@@ -1120,13 +1154,23 @@ def collect_work_items(
     for item in items:
         wt = item.get("worktree_path")
         item["test_evidence"] = (
-            {"level": "NONE", "sources": [], "reason": "Not applicable."}
+            {"level": "NONE", "sources": [], "reason": "Not applicable.",
+             "known_failed": 0, "new_failed": 0, "known_failures": [], "new_failures": []}
             if item["git"].get("long_lived") or item["git"].get("merged")
             else collect_test_evidence(
                 Path(wt) if wt else None, item["branch"], item["git"]["files"],
                 item["git"].get("dirty_sample") or [], cfg.test_markers, cfg.test_result_globs,
+                known_failures=cfg.known_failures,
             )
         )
+        has_work_docs = bool(item.get("task_file") or item.get("report") or item.get("reviews"))
+        diff_findings = (
+            scan_diff_rules(resolved, item["git"].get("base_ref"), item["branch"], cfg.diff_rules)
+            if has_work_docs and not item["git"].get("long_lived") and not item["git"].get("merged") and item["git"].get("commit_count", 0) > 0
+            else []
+        )
+        item["diff_findings"] = diff_findings
+        item["diff_findings_summary"] = summarize_diff_findings(diff_findings)
         proof = None if item["git"].get("long_lived") or item["git"].get("merged") else read_proof(resolved, item["branch"])
         item["proof"] = proof
         if proof and not item["git"]["dirty_count"]:
@@ -1167,3 +1211,56 @@ def collect_work_items(
             "long_lived": sum(1 for i in items if i["state"] == "LONG_LIVED"),
         },
     }
+
+
+def resolve_branch_target(repo_path: Path, target: str) -> str:
+    """Resolve either an exact branch name or a task key (e.g. `T-547`) to a local branch name."""
+    resolved = repo_path.resolve()
+    name = target.strip()
+    if not name:
+        raise ValueError("Empty branch or task key.")
+    ok, _, _ = run_git(resolved, ["rev-parse", "--verify", "--quiet", f"refs/heads/{name}"])
+    if ok:
+        return name
+
+    cfg = load_config(resolved)
+    want_key = name.upper()
+    tasks = _scan_task_files(resolved, cfg, limit=400)
+    for t in tasks:
+        if (t.get("task_key") or "").upper() == want_key and t.get("branch_hint"):
+            bh = t["branch_hint"]
+            ok_b, _, _ = run_git(resolved, ["rev-parse", "--verify", "--quiet", f"refs/heads/{bh}"])
+            if ok_b:
+                return bh
+
+    ok_br, out_br, _ = run_git(resolved, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    local_branches = [br.strip() for br in out_br.splitlines() if br.strip()] if ok_br and out_br else []
+    if local_branches:
+        key_re = cfg.key_re
+        for b in local_branches:
+            m = key_re.search(b)
+            if m and m.group(1).upper() == want_key:
+                return b
+        # Fallback: match branch slug against task file name (e.g. T-550-biblioteka-popravke-otprema -> radovan/biblioteka-popravke-otprema)
+        for t in tasks:
+            if (t.get("task_key") or "").upper() == want_key:
+                for b in local_branches:
+                    slug = _slug(b)
+                    if len(slug) >= 4 and slug in t["name"]:
+                        return b
+
+    reports = _scan_reports(resolved, cfg, limit=400)
+    for r in reports:
+        if want_key in (r.get("task_keys") or []) and r.get("branch_hint"):
+            bh = r["branch_hint"]
+            ok_b, _, _ = run_git(resolved, ["rev-parse", "--verify", "--quiet", f"refs/heads/{bh}"])
+            if ok_b:
+                return bh
+    for r in reports:
+        if want_key in (r.get("task_keys") or []):
+            for b in local_branches:
+                slug = _slug(b)
+                if len(slug) >= 4 and slug in r["name"]:
+                    return b
+
+    raise ValueError(f"Could not resolve branch or task `{target}` in {resolved}.")

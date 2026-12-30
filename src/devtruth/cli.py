@@ -266,7 +266,41 @@ def _print_report_audit(result: dict[str, Any]) -> int:
             print(f"  {_c('[WARN]', '33')} {path}")
         print()
 
+    action_items = result.get("action_items") or []
+    if action_items:
+        print(_c("HOW TO FIX", "1"))
+        for item in action_items:
+            print(f"  - {item}")
+        print()
+
     return 1 if verdict == "CLAIM_MISMATCH" else 0
+
+
+def _print_gate(gate: dict[str, Any]) -> int:
+    v_color = {"READY": "32", "READY_WITH_NOTES": "33", "NOT_READY": "31"}.get(gate["verdict"], "0")
+    key = f"[{gate['task_key']}] " if gate.get("task_key") else ""
+    print(_c(f"GATE: {key}{gate['branch']} @ {gate['head_sha']}", "1"))
+    print(f"VERDICT: {_c(gate['verdict'], v_color)}  (base: {gate.get('base_ref') or '—'})\n")
+    s_color = {"pass": "32", "warn": "33", "fail": "31"}
+    s_label = {"pass": "[PASS]", "warn": "[WARN]", "fail": "[FAIL]"}
+    for c in gate["checks"]:
+        badge = _c(s_label.get(c["status"], c["status"].upper()), s_color.get(c["status"], "0"))
+        print(f"  ({c['id']}) {badge} {c['name']:<11} {c['detail']}")
+        for f in (c.get("findings") or [])[:5]:
+            loc = f"{f['file']}:{f['line']}" if f.get("line") else f["file"]
+            print(f"        - [{f['severity'].upper()}] {f['id']} @ {loc}: {f['message']}")
+        for nf in (c.get("new_failures") or [])[:5]:
+            print(f"        - NEW FAIL: {nf}")
+        for kf in (c.get("known_failures") or [])[:5]:
+            print(f"        - KNOWN FAIL: {kf}")
+        for ai in (c.get("action_items") or [])[:3]:
+            print(f"        - {ai}")
+    if gate.get("notes"):
+        print()
+        for n in gate["notes"]:
+            print(_c(f"  Note: {n}", "33"))
+    print(f"\n  {_c(gate['note'], '90')}")
+    return int(gate["exit_code"])
 
 
 def _print_brief(brief: dict[str, Any]) -> int:
@@ -331,7 +365,17 @@ def _print_brief(brief: dict[str, Any]) -> int:
         te = it.get("test_evidence") or {}
         if te.get("sources"):
             s0 = te["sources"][0]
-            print(f"  Tests:     {te['level']}: {s0['total']} {s0['unit']}, {s0['failed']} failed ({s0['path']}); not re-run")
+            known_f = te.get("known_failed", s0.get("known_failed", 0))
+            new_f = te.get("new_failed", s0.get("new_failed", s0["failed"]))
+            ftxt = f"{known_f} known, {new_f} new failed" if known_f else f"{s0['failed']} failed"
+            print(f"  Tests:     {te['level']}: {s0['total']} {s0['unit']}, {ftxt} ({s0['path']}); not re-run")
+        df_sum = it.get("diff_findings_summary") or {}
+        if df_sum.get("block") or df_sum.get("warn"):
+            print(
+                f"  DiffRules: "
+                + _c(f"{df_sum.get('block', 0)} block", "31" if df_sum.get("block") else "90")
+                + f", {df_sum.get('warn', 0)} warn, {df_sum.get('info', 0)} info"
+            )
         if it["task_file"]:
             print(f"  Task:      {it['task_file']}")
         g = it["git"]
@@ -423,7 +467,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument(
         "--branch", default=None, help="Optional branch the report belongs to (overrides auto-detection)."
     )
+    p_report.add_argument(
+        "--exit-code",
+        action="store_true",
+        help="Exit 0 only for VERIFIED or VERIFIED_WITH_WARNINGS (with a known branch); otherwise exit 1.",
+    )
     p_report.add_argument("--json", action="store_true", help="Print strict JSON.")
+
+    p_gate = sub.add_parser(
+        "gate", help="Pre-transfer gate for a task key or branch: READY / READY_WITH_NOTES / NOT_READY."
+    )
+    p_gate.add_argument("target", help="Task key (e.g. T-547) or local branch name.")
+    p_gate.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_gate.add_argument("--json", action="store_true", help="Print strict JSON.")
+
+    p_rb = sub.add_parser(
+        "review-brief", help="Plain-text briefing packet for an independent reviewer (no model)."
+    )
+    p_rb.add_argument("target", help="Task key (e.g. T-548) or local branch name.")
+    p_rb.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
+    p_rb.add_argument("--out", default=None, help="Write to a file instead of stdout.")
 
     p_verify = sub.add_parser(
         "verify", help="Run a verification command and record a deterministic stamp for HEAD."
@@ -568,12 +631,47 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if payload["state"]["observation_ok"] else 2
         return _print_status(payload)
 
+    if args.command == "gate":
+        from devtruth.gate import evaluate_gate
+
+        try:
+            gate = evaluate_gate(repo, args.target)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(gate, indent=2, ensure_ascii=False))
+            return int(gate["exit_code"])
+        return _print_gate(gate)
+
+    if args.command == "review-brief":
+        from devtruth.review_brief import build_review_brief
+
+        try:
+            text = build_review_brief(repo, args.target)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8")
+            print(f"Written: {args.out} ({len(text)} characters)")
+        else:
+            print(text)
+        return 0
+
     if args.command == "check-report":
         result = audit_report(repo, Path(args.report), base_ref=args.base, branch=args.branch)
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
-            return 0 if result.get("ok") and result.get("verdict") != "CLAIM_MISMATCH" else 1
-        return _print_report_audit(result)
+        else:
+            _print_report_audit(result)
+        if not result.get("ok"):
+            return 2
+        if args.exit_code:
+            ok_verdict = result.get("verdict") in ("VERIFIED", "VERIFIED_WITH_WARNINGS")
+            has_branch = result.get("branch") is not None
+            return 0 if (ok_verdict and has_branch) else 1
+        return 0 if result.get("verdict") != "CLAIM_MISMATCH" else 1
 
     if args.command == "verify":
         stamp = run_verify_and_stamp(repo, command=args.cmd, timeout=args.timeout)

@@ -7,6 +7,7 @@ The path can be overridden with the `DEVTRUTH_CONFIG` variable (handy for trying
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -24,14 +25,56 @@ DEFAULT_REVIEW_FINDINGS_PATTERN = (
     r"(?P<minor>\d+)\s*(?:SITN[OAIE]?|minor)\b"
 )
 DEFAULT_IMPLEMENTER_PATTERN = r"^\s*Implementer:\s*([A-Za-z][\w-]*-\d+)"
+DEFAULT_DIFF_RULES: list[dict[str, Any]] = [
+    {
+        "id": "secret-file",
+        "target": "path",
+        "pattern": r"(?:^|/)(?:\.env(?!\.example\b|\.(?:testing|dist|sample)\b)(?:\.[A-Za-z0-9_-]+)?|auth\.json)$",
+        "severity": "block",
+        "message": "Secret or local environment file (.env / auth.json) added to Git.",
+    },
+    {
+        "id": "log-sensitive-var",
+        "pattern": r"\bLog::\w+\([^;\n]*\$(?:[A-Za-z_]\w*)?(?:query|text|body)(?:[A-Za-z_]\w*)?",
+        "severity": "warn",
+        "message": "Log call includes a variable matching query/text/body (check for leaking user or document text).",
+    },
+    {
+        "id": "destructive-command",
+        "pattern": r"\b(?:migrate:fresh|app:flush-local|DROP\s+DATABASE)\b|git\s+push\s+--force\b|reset\s+--hard\b",
+        "severity": "block",
+        "message": "Destructive command or SQL statement added in diff.",
+    },
+    {
+        "id": "iban-jib-in-tests",
+        "pattern": r"(?<![0-9A-Za-z])(?:[A-Z]{2}\d{2}[0-9]{12,26}|\d{13})(?![0-9A-Za-z])",
+        "paths": ["tests/*", "test/*", "*Test.php", "*_test.py", "*.spec.*", "*.test.*", "*fixtures/*", "*Fixtures/*"],
+        "severity": "warn",
+        "message": "Possible real IBAN or 13-digit JIB pattern added in tests or fixtures.",
+    },
+]
+_VALID_DIFF_SEVERITIES = ("info", "warn", "block")
 _KNOWN_KEYS = {
     "default_branch", "base_branch", "task_globs", "report_globs", "task_key_pattern", "pr_draft_prefix",
     "test_markers", "rule_files", "rule_sections", "verify_cmd", "require_work_status",
-    "risk_files_threshold", "risk_paths", "review_chain", "reviewers", "review_independent",
-    "review_findings_pattern", "implementer_pattern", "summary_language",
-    "branch_hint_words", "review_words", "test_result_globs", "test_claim_patterns",
+    "risk_files_threshold", "risk_paths", "risk_exclude", "report_ignore_globs",
+    "review_chain", "reviewers", "review_independent",
+    "review_findings_pattern", "implementer_pattern", "diff_rules", "known_failures",
+    "summary_language", "branch_hint_words", "review_words", "test_result_globs", "test_claim_patterns",
     "prove_cmd", "prove_link", "prove_timeout", "prove_overlay_tests",
 }
+
+
+def matches_any_glob(path: str, patterns: list[str]) -> bool:
+    """Match a repo-relative path against glob patterns (`*/X` also matches top-level `X`)."""
+    norm = path.replace("\\", "/").lstrip("./")
+    for pat in patterns:
+        p = pat.replace("\\", "/").lstrip("./")
+        if fnmatch.fnmatchcase(norm, p):
+            return True
+        if p.startswith("*/") and fnmatch.fnmatchcase(norm, p[2:]):
+            return True
+    return False
 
 
 def branch_hint_re(words: list[str]) -> re.Pattern[str]:
@@ -58,11 +101,15 @@ class ProjectConfig:
     require_work_status: bool = False
     risk_files_threshold: int | None = None
     risk_paths: list[str] = field(default_factory=list)
+    risk_exclude: list[str] = field(default_factory=list)
+    report_ignore_globs: list[str] = field(default_factory=list)
     review_chain: list[str] = field(default_factory=list)
     reviewers: list[str] = field(default_factory=list)
     review_independent: bool = True
     review_findings_pattern: str = DEFAULT_REVIEW_FINDINGS_PATTERN
     implementer_pattern: str = DEFAULT_IMPLEMENTER_PATTERN
+    diff_rules: list[dict[str, Any]] = field(default_factory=lambda: [dict(r) for r in DEFAULT_DIFF_RULES])
+    known_failures: list[str] = field(default_factory=list)
     summary_language: str = "English"
     test_result_globs: list[str] = field(default_factory=list)
     test_claim_patterns: list[str] = field(default_factory=list)
@@ -116,6 +163,27 @@ def load_config(repo: Path) -> ProjectConfig:
         re.compile(cfg.implementer_pattern)
         for pat in cfg.reviewers:
             re.compile(pat)
+        if not isinstance(cfg.diff_rules, list):
+            raise ValueError(f"{path}: `diff_rules` must be a list")
+        for idx, rule in enumerate(cfg.diff_rules):
+            if not isinstance(rule, dict):
+                raise ValueError(f"{path}: diff_rules[{idx}] must be an object")
+            for req in ("id", "pattern", "severity", "message"):
+                if req not in rule or not isinstance(rule[req], str) or not rule[req].strip():
+                    raise ValueError(f"{path}: diff_rules[{idx}] missing valid `{req}`")
+            if rule["severity"] not in _VALID_DIFF_SEVERITIES:
+                raise ValueError(
+                    f"{path}: diff_rules[{idx}].severity must be one of {_VALID_DIFF_SEVERITIES}"
+                )
+            if "target" in rule and rule["target"] not in ("line", "path"):
+                raise ValueError(f"{path}: diff_rules[{idx}].target must be 'line' or 'path'")
+            re.compile(rule["pattern"])
+        if not isinstance(cfg.known_failures, list):
+            raise ValueError(f"{path}: `known_failures` must be a list")
+        if not isinstance(cfg.risk_exclude, list):
+            raise ValueError(f"{path}: `risk_exclude` must be a list")
+        if not isinstance(cfg.report_ignore_globs, list):
+            raise ValueError(f"{path}: `report_ignore_globs` must be a list")
     except re.error as exc:
         raise ValueError(f"{path}: invalid regex ({exc})") from exc
     cfg.source = str(path)

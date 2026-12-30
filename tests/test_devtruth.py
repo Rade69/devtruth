@@ -940,6 +940,341 @@ class DevTruthTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_config(repo)
 
+    def test_diff_rules_detects_secrets_logs_destructive_and_iban_jib_in_added_lines(self) -> None:
+        from devtruth.diff_rules import scan_diff_rules, scan_diff_text
+        from devtruth.config import DEFAULT_DIFF_RULES
+
+        # Removed lines must not trigger
+        removed_diff = (
+            "diff --git a/a.sh b/a.sh\n"
+            "--- a/a.sh\n+++ b/a.sh\n"
+            "@@ -1 +0,0 @@\n"
+            "-php artisan migrate:fresh\n"
+        )
+        self.assertEqual(scan_diff_text(removed_diff, DEFAULT_DIFF_RULES), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            _git(repo, "checkout", "-b", "feat/rules")
+            (repo / ".env").write_text("SECRET=1\n")
+            (repo / ".env.example").write_text("EXAMPLE=1\n")
+            (repo / "auth.json").write_text("{}\n")
+            (repo / "src" / "log.php").write_text("<?php\nLog::info('x', ['q' => $queryText]);\n")
+            (repo / "deploy.sh").write_text("php artisan migrate:fresh\ngit push --force\n")
+            (repo / "tests" / "fixtures").mkdir(parents=True)
+            (repo / "tests" / "fixtures" / "sample.json").write_text(
+                '{"jib": "4200123450001", "iban": "BA391290079401028494"}\n'
+            )
+            (repo / "src" / "num.py").write_text("ts = 1700000000000\n")
+            _git(repo, "add", "-f", ".env", "auth.json")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add risky diff lines")
+
+            hits = scan_diff_rules(repo, "main", "feat/rules", DEFAULT_DIFF_RULES)
+            by_id = {(h["id"], h["file"]): h["severity"] for h in hits}
+            self.assertEqual(by_id.get(("secret-file", ".env")), "block")
+            self.assertEqual(by_id.get(("secret-file", "auth.json")), "block")
+            self.assertNotIn(("secret-file", ".env.example"), by_id)
+            self.assertEqual(by_id.get(("log-sensitive-var", "src/log.php")), "warn")
+            self.assertEqual(by_id.get(("destructive-command", "deploy.sh")), "block")
+            self.assertEqual(by_id.get(("iban-jib-in-tests", "tests/fixtures/sample.json")), "warn")
+            self.assertNotIn(("iban-jib-in-tests", "src/num.py"), by_id)
+
+            # Invalid diff_rules raises ValueError
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({"diff_rules": [{"id": "bad", "pattern": "[x", "severity": "nope", "message": "m"}]})
+            )
+            with self.assertRaises(ValueError):
+                load_config(repo)
+
+    def test_known_failures_separates_eight_known_and_one_new_failure(self) -> None:
+        from devtruth.test_evidence import collect_test_evidence
+        from devtruth.gate import evaluate_gate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "docs" / "agent-tasks").mkdir(parents=True)
+            (repo / "agent_reports").mkdir()
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({
+                    "default_branch": "main",
+                    "known_failures": ["tests/Feature/Tenant/Authorization/*"],
+                })
+            )
+            _git(repo, "checkout", "-b", "feat/known")
+            (repo / "src" / "ok.py").write_text("x = 1\n")
+            _git(repo, "add", "src/ok.py")
+            _git(repo, "commit", "-m", "Add ok change")
+            sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+            _git(repo, "checkout", "main")
+
+            (repo / "docs" / "agent-tasks" / "T-80-known.md").write_text(
+                "# T-80 known\nBranch `feat/known`.\n"
+            )
+            (repo / "agent_reports" / "T-80-done.md").write_text(
+                f"---\nagent: agy-1\nwork_status: completed\ntasks:\n  - T-80\n---\n"
+                f"# T-80\nBranch `feat/known`. Commit `{sha}` changed `src/ok.py`.\n"
+            )
+            wt_dir = Path(tmp) / "wt-known"
+            _git(repo, "worktree", "add", str(wt_dir), "feat/known")
+
+            known_xml = "".join(
+                f'<testcase classname="AuthTest" name="test_auth_{i}" '
+                f'file="tests/Feature/Tenant/Authorization/Auth{i}Test.php"><failure/></testcase>'
+                for i in range(8)
+            )
+            junit = wt_dir / ".devtruth" / "junit.xml"
+            junit.parent.mkdir(parents=True, exist_ok=True)
+            # 1) 8 known, 0 new -> FRESH_PASS (known still listed, not hidden)
+            junit.write_text(
+                f'<testsuite><testcase file="tests/Unit/OkTest.php" name="test_ok"/>{known_xml}</testsuite>'
+            )
+            ev8 = collect_test_evidence(
+                wt_dir, "feat/known", ["src/ok.py"], [], ["tests/"],
+                known_failures=["tests/Feature/Tenant/Authorization/*"],
+            )
+            self.assertEqual(ev8["level"], "FRESH_PASS")
+            self.assertEqual(ev8["known_failed"], 8)
+            self.assertEqual(ev8["new_failed"], 0)
+            self.assertEqual(len(ev8["known_failures"]), 8)
+
+            # 2) 8 known + 1 new -> FRESH_FAIL and gate NOT_READY (exit 2)
+            junit.write_text(
+                f'<testsuite>{known_xml}'
+                f'<testcase classname="NewTest" name="test_reg" file="tests/Feature/NewTest.php"><failure/></testcase>'
+                f'</testsuite>'
+            )
+            ev9 = collect_test_evidence(
+                wt_dir, "feat/known", ["src/ok.py"], [], ["tests/"],
+                known_failures=["tests/Feature/Tenant/Authorization/*"],
+            )
+            self.assertEqual(ev9["level"], "FRESH_FAIL")
+            self.assertEqual(ev9["known_failed"], 8)
+            self.assertEqual(ev9["new_failed"], 1)
+            self.assertEqual(ev9["new_failures"], ["tests/Feature/NewTest.php::test_reg"])
+
+            gate = evaluate_gate(repo, "T-80")
+            self.assertEqual(gate["verdict"], "NOT_READY")
+            self.assertEqual(gate["exit_code"], 2)
+            check_a = next(c for c in gate["checks"] if c["id"] == "a")
+            self.assertEqual(check_a["status"], "fail")
+            self.assertIn("1 new", check_a["detail"])
+            self.assertIn("8 known", check_a["detail"])
+
+    def test_risk_exclude_and_report_ignore_globs_and_folder_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({
+                    "default_branch": "main",
+                    "risk_paths": ["app/Agent/Library/*"],
+                    "risk_exclude": ["*/CONTEXT.md", "docs/*", "lang/*"],
+                    "report_ignore_globs": ["lang/*", "*/CONTEXT.md", "tests/*"],
+                })
+            )
+            (repo / "agent_reports").mkdir()
+
+            # Branch 1: only CONTEXT.md inside risk_paths -> NOT risky
+            _git(repo, "checkout", "-b", "feat/ctx-only")
+            (repo / "app" / "Agent" / "Library").mkdir(parents=True)
+            (repo / "app" / "Agent" / "Library" / "CONTEXT.md").write_text("# Context\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "Update context doc only")
+            ctx_sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+
+            # Branch 2: real code file + CONTEXT.md + lang + tests -> risky reason names code file, NOT CONTEXT.md
+            _git(repo, "checkout", "-b", "feat/real-risk", "main")
+            (repo / "app" / "Agent" / "Library").mkdir(parents=True, exist_ok=True)
+            (repo / "app" / "Agent" / "Library" / "CONTEXT.md").write_text("# Context\n")
+            (repo / "app" / "Agent" / "Library" / "Service.php").write_text("<?php\n")
+            (repo / "lang").mkdir()
+            (repo / "lang" / "bs.json").write_text("{}\n")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "LibTest.php").write_text("<?php\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "Add library service")
+            risk_sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+            _git(repo, "checkout", "main")
+
+            # Report mentions ONLY the folder `app/Agent/Library/`, not individual files
+            (repo / "agent_reports" / "ctx-only.md").write_text(
+                f"---\nagent: pi-1\nwork_status: completed\n---\n# ctx\nBranch `feat/ctx-only`. Commit `{ctx_sha}`.\n"
+            )
+            (repo / "agent_reports" / "real-risk.md").write_text(
+                f"---\nagent: pi-1\nwork_status: completed\n---\n# risk\n"
+                f"Branch `feat/real-risk`. Commit `{risk_sha}`. Changed folder `app/Agent/Library/`.\n"
+            )
+
+            items = {i["branch"]: i for i in collect_work_items(repo, branches=["feat/ctx-only", "feat/real-risk"])["items"]}
+            self.assertEqual(items["feat/ctx-only"]["risk"]["level"], "normal")
+            self.assertEqual(items["feat/real-risk"]["risk"]["level"], "high")
+            reasons_text = " ".join(items["feat/real-risk"]["risk"]["reasons"])
+            self.assertIn("Service.php", reasons_text)
+            self.assertNotIn("CONTEXT.md", reasons_text)
+            self.assertIn("(1)", reasons_text)
+
+            audit = audit_report(repo, repo / "agent_reports" / "real-risk.md")
+            self.assertEqual(audit["unreported_changes"], [])
+            # CONTEXT.md is covered by folder `app/Agent/Library/`; lang/bs.json and tests/LibTest.php are ignored
+            self.assertEqual(audit["summary"]["unreported_ignored"], 2)
+
+    def test_gate_ready_notes_and_not_ready_exit_codes(self) -> None:
+        from devtruth.gate import evaluate_gate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "docs" / "agent-tasks").mkdir(parents=True)
+            (repo / "agent_reports").mkdir()
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({
+                    "default_branch": "main",
+                    "risk_paths": ["app/Auth/*"],
+                    "reviewers": [r"^pi-\d+$"],
+                    "review_independent": True,
+                })
+            )
+            _git(repo, "checkout", "-b", "feat/ready")
+            (repo / "src" / "clean.py").write_text("ok = True\n")
+            _git(repo, "add", "src/clean.py")
+            _git(repo, "commit", "-m", "Add clean feature")
+            ready_sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+
+            _git(repo, "checkout", "-b", "feat/risky", "main")
+            (repo / "app" / "Auth").mkdir(parents=True)
+            (repo / "app" / "Auth" / "Guard.php").write_text("<?php\n")
+            _git(repo, "add", "app/Auth/Guard.php")
+            _git(repo, "commit", "-m", "Add auth guard")
+            risky_sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+            _git(repo, "checkout", "main")
+
+            (repo / "docs" / "agent-tasks" / "T-90-ready.md").write_text("# T-90\nBranch `feat/ready`.\n")
+            (repo / "agent_reports" / "T-90-ready.md").write_text(
+                f"---\nagent: agy-1\nwork_status: completed\ntasks:\n  - T-90\n---\n"
+                f"# T-90\nBranch `feat/ready`. Commit `{ready_sha}` changed `src/clean.py`.\n"
+            )
+            wt_ready = Path(tmp) / "wt-ready"
+            _git(repo, "worktree", "add", str(wt_ready), "feat/ready")
+            # No trace yet -> READY_WITH_NOTES (exit 1)
+            g_notes = evaluate_gate(repo, "T-90")
+            self.assertEqual(g_notes["verdict"], "READY_WITH_NOTES")
+            self.assertEqual(g_notes["exit_code"], 1)
+
+            # Add fresh passing trace -> READY (exit 0)
+            junit = wt_ready / ".devtruth" / "junit.xml"
+            junit.parent.mkdir(parents=True, exist_ok=True)
+            junit.write_text('<testsuite><testcase name="test_ok"/></testsuite>')
+            g_ready = evaluate_gate(repo, "T-90")
+            self.assertEqual(g_ready["verdict"], "READY")
+            self.assertEqual(g_ready["exit_code"], 0)
+
+            # Risky branch without independent review -> NOT_READY (exit 2)
+            (repo / "docs" / "agent-tasks" / "T-91-risky.md").write_text("# T-91\nBranch `feat/risky`.\n")
+            (repo / "agent_reports" / "T-91-risky.md").write_text(
+                f"---\nagent: pi-1\nwork_status: completed\ntasks:\n  - T-91\n---\n"
+                f"# T-91\nBranch `feat/risky`. Commit `{risky_sha}` changed `app/Auth/Guard.php`.\n"
+            )
+            g_risky = evaluate_gate(repo, "T-91")
+            self.assertEqual(g_risky["verdict"], "NOT_READY")
+            self.assertEqual(g_risky["exit_code"], 2)
+            self.assertEqual(next(c for c in g_risky["checks"] if c["id"] == "c")["status"], "fail")
+
+            # Add independent review by pi-3 covering head + fresh trace -> READY (exit 0)
+            (repo / "agent_reports" / "T-91-review.md").write_text(
+                f"---\nagent: pi-3\nreport_type: review\ntasks:\n  - T-91\n---\n"
+                f"# T-91 review\nReviewed `{risky_sha}` on `feat/risky`.\n"
+            )
+            wt_risky = Path(tmp) / "wt-risky"
+            _git(repo, "worktree", "add", str(wt_risky), "feat/risky")
+            j2 = wt_risky / ".devtruth" / "junit.xml"
+            j2.parent.mkdir(parents=True, exist_ok=True)
+            j2.write_text('<testsuite><testcase name="test_guard"/></testsuite>')
+            g_risky_ok = evaluate_gate(repo, "T-91")
+            self.assertEqual(g_risky_ok["verdict"], "READY")
+            self.assertEqual(g_risky_ok["exit_code"], 0)
+
+    def test_check_report_exit_code_and_action_items(self) -> None:
+        from devtruth.cli import main as cli_main
+        import io
+        import contextlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            _git(repo, "checkout", "-b", "feat/selfcheck")
+            (repo / "src" / "one.py").write_text("a = 1\n")
+            _git(repo, "add", "src/one.py")
+            _git(repo, "commit", "-m", "Add one")
+            sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+            _git(repo, "checkout", "main")
+
+            rep_ok = repo / "ok.md"
+            rep_ok.write_text(f"# OK\nBranch `feat/selfcheck`. Commit `{sha}` changed `src/one.py`.\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main(["check-report", str(rep_ok), "--repo", str(repo), "--exit-code"])
+            self.assertEqual(rc, 0)
+
+            rep_unknown = repo / "unknown.md"
+            rep_unknown.write_text("# Unknown\nNo branch and no commits.\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_u = cli_main(["check-report", str(rep_unknown), "--repo", str(repo), "--exit-code"])
+            self.assertEqual(rc_u, 1)
+            self.assertIn("HOW TO FIX", buf.getvalue())
+            self.assertIn("BRANCH_UNKNOWN", buf.getvalue())
+
+            rep_bad = repo / "bad.md"
+            rep_bad.write_text(f"# Bad\nBranch `feat/selfcheck`. Commit `1a2b3c4d` changed `src/nope.py`.\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_b = cli_main(["check-report", str(rep_bad), "--repo", str(repo), "--exit-code"])
+            self.assertEqual(rc_b, 1)
+            self.assertIn("HOW TO FIX", buf.getvalue())
+            self.assertIn("1a2b3c4d", buf.getvalue())
+
+    def test_review_brief_builds_grouped_files_checklist_and_findings(self) -> None:
+        from devtruth.review_brief import build_review_brief
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "docs" / "agent-tasks").mkdir(parents=True)
+            (repo / "agent_reports").mkdir()
+            _git(repo, "checkout", "-b", "feat/full")
+            (repo / "database" / "migrations").mkdir(parents=True)
+            (repo / "database" / "migrations" / "2026_add_idx.php").write_text("<?php\n")
+            (repo / "routes").mkdir()
+            (repo / "routes" / "tenant.php").write_text("<?php\nLog::info('q', ['q' => $query]);\n")
+            (repo / "lang").mkdir()
+            (repo / "lang" / "bs.json").write_text("{}\n")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "FooTest.php").write_text("<?php\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "Add full feature")
+            sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+            _git(repo, "checkout", "main")
+
+            (repo / "docs" / "agent-tasks" / "T-99-full.md").write_text("# T-99 full\nBranch `feat/full`.\n")
+            (repo / "agent_reports" / "T-99-impl.md").write_text(
+                f"---\nagent: agy-1\nwork_status: completed\ntasks:\n  - T-99\n---\n"
+                f"# T-99\nBranch `feat/full`. Commit `{sha}` changed `routes/tenant.php`.\n"
+            )
+
+            text = build_review_brief(repo, "T-99")
+            self.assertIn("# Review brief: [T-99]", text)
+            self.assertIn("## Commits above", text)
+            self.assertIn("## Files by folder", text)
+            self.assertIn("database/migrations/", text)
+            self.assertIn("log-sensitive-var", text)
+            self.assertIn("## What the reviewer must check", text)
+            self.assertIn("Migration:", text)
+            self.assertIn("Routes/Controllers:", text)
+            self.assertIn("Logging/Exceptions:", text)
+            self.assertIn("Translations:", text)
+            self.assertIn("Tests:", text)
+
 
 if __name__ == "__main__":
     unittest.main()

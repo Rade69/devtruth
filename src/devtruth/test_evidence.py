@@ -47,6 +47,7 @@ def _read_junit(path: Path) -> dict[str, Any] | None:
         return None
     total = failed = skipped = 0
     names: list[str] = []
+    failed_cases: list[dict[str, str]] = []
     seen: set[int] = set()
     for suite in suites:
         for case in suite.iter("testcase"):
@@ -54,14 +55,19 @@ def _read_junit(path: Path) -> dict[str, Any] | None:
                 continue
             seen.add(id(case))
             total += 1
+            cfile = (case.get("file") or "").replace("\\", "/")
+            cclass = case.get("classname") or ""
+            cname = case.get("name") or ""
             if case.find("failure") is not None or case.find("error") is not None:
                 failed += 1
+                label = f"{cfile}::{cname}" if cfile and cname else (f"{cclass}::{cname}" if cclass and cname else (cname or cfile or cclass or "unknown"))
+                failed_cases.append({"label": label, "file": cfile, "classname": cclass, "name": cname})
             if case.find("skipped") is not None:
                 skipped += 1
-            names.append(f"{case.get('file', '')} {case.get('classname', '')}")
+            names.append(f"{cfile} {cclass}")
     if not total:
         return None
-    return {"total": total, "failed": failed, "skipped": skipped, "names": names}
+    return {"total": total, "failed": failed, "skipped": skipped, "names": names, "failed_cases": failed_cases}
 
 
 def _read_vitest(path: Path) -> dict[str, Any] | None:
@@ -73,13 +79,17 @@ def _read_vitest(path: Path) -> dict[str, Any] | None:
     if not isinstance(results, list):
         return None
     names, failed = [], 0
+    failed_cases: list[dict[str, str]] = []
     for entry in results:
         if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], dict):
-            names.append(str(entry[0]))
-            failed += 1 if entry[1].get("failed") else 0
+            n = str(entry[0])
+            names.append(n)
+            if entry[1].get("failed"):
+                failed += 1
+                failed_cases.append({"label": n, "file": n, "classname": "", "name": n})
     if not names:
         return None
-    return {"total": len(names), "failed": failed, "skipped": 0, "names": names, "unit": "test files"}
+    return {"total": len(names), "failed": failed, "skipped": 0, "names": names, "unit": "test files", "failed_cases": failed_cases}
 
 
 def _read_phpunit(path: Path) -> dict[str, Any] | None:
@@ -93,8 +103,9 @@ def _read_phpunit(path: Path) -> dict[str, Any] | None:
     defects = data.get("defects") or {}
     if not isinstance(times, dict) or not times:
         return None
-    return {"total": len(times), "failed": len(defects) if isinstance(defects, dict) else 0,
-            "skipped": 0, "names": list(times)}
+    defect_keys = list(defects) if isinstance(defects, dict) else []
+    failed_cases = [{"label": str(k), "file": "", "classname": str(k).split("::", 1)[0], "name": str(k)} for k in defect_keys]
+    return {"total": len(times), "failed": len(defect_keys), "skipped": 0, "names": list(times), "failed_cases": failed_cases}
 
 
 def _read_pytest(path: Path) -> dict[str, Any] | None:
@@ -106,6 +117,10 @@ def _read_pytest(path: Path) -> dict[str, Any] | None:
         return None
     total = 0
     names = list(failed)
+    failed_cases = [
+        {"label": str(k), "file": str(k).split("::", 1)[0], "classname": "", "name": str(k)}
+        for k in failed
+    ]
     nodeids = path.parent / "nodeids"
     try:
         ids = json.loads(nodeids.read_text(encoding="utf-8"))
@@ -115,7 +130,7 @@ def _read_pytest(path: Path) -> dict[str, Any] | None:
     except (OSError, json.JSONDecodeError):
         pass
     return {"total": total, "failed": len(failed), "skipped": 0, "names": names,
-            "unknown_total": total == 0}
+            "unknown_total": total == 0, "failed_cases": failed_cases}
 
 
 _READERS = {"junit": _read_junit, "vitest": _read_vitest, "phpunit": _read_phpunit, "pytest": _read_pytest}
@@ -143,6 +158,27 @@ def _last_change_time(repo: Path, branch: str, dirty: list[str]) -> float:
     return latest
 
 
+def _case_is_known(case: dict[str, str], patterns: list[str]) -> bool:
+    if not patterns:
+        return False
+    cfile = case.get("file", "")
+    cclass = case.get("classname", "")
+    cname = case.get("name", "")
+    label = case.get("label", "")
+    candidates = [c for c in (label, cfile, cclass, cname, f"{cclass}::{cname}" if cclass and cname else "") if c]
+    if cclass and "." in cclass and not cfile:
+        candidates.append(cclass.replace(".", "/"))
+    for pat in patterns:
+        p = pat.replace("\\", "/")
+        for cand in candidates:
+            if cand == p or fnmatch.fnmatchcase(cand, p):
+                return True
+            # Allow pattern without leading path (e.g. `Authorization/FooTest.php`) or partial `fnmatch`
+            if "/" in p and cand.endswith(p):
+                return True
+    return False
+
+
 def collect_test_evidence(
     worktree: Path | None,
     branch: str,
@@ -150,10 +186,20 @@ def collect_test_evidence(
     dirty_files: list[str],
     test_markers: list[str],
     extra_globs: list[str] | None = None,
+    known_failures: list[str] | None = None,
 ) -> dict[str, Any]:
     """Look for traces of executed tests in the branch's worktree and judge their freshness."""
     if worktree is None or not worktree.is_dir():
-        return {"level": "NONE", "reason": "The branch has no worktree, so no test traces can be read.", "sources": []}
+        return {
+            "level": "NONE",
+            "reason": "The branch has no worktree, so no test traces can be read.",
+            "sources": [],
+            "known_failed": 0,
+            "new_failed": 0,
+            "known_failures": [],
+            "new_failures": [],
+        }
+    known_pats = known_failures or []
     sources_spec = list(_DEFAULT_SOURCES) + [("junit", g) for g in (extra_globs or [])]
     last_change = _last_change_time(worktree, branch, dirty_files)
     changed_tests = [f for f in changed_files if any(m in f for m in test_markers)]
@@ -171,6 +217,14 @@ def collect_test_evidence(
             mtime = path.stat().st_mtime
             haystack = " ".join(info["names"])
             covered = [t for t in changed_tests if Path(t).stem in haystack or t in haystack]
+            known_list: list[str] = []
+            new_list: list[str] = []
+            for fc in info.get("failed_cases") or []:
+                if _case_is_known(fc, known_pats):
+                    known_list.append(fc["label"])
+                else:
+                    new_list.append(fc["label"])
+            untracked_fails = max(0, info["failed"] - (len(known_list) + len(new_list)))
             sources.append({
                 "kind": kind,
                 "path": str(path.relative_to(worktree)),
@@ -178,6 +232,10 @@ def collect_test_evidence(
                 "after_last_change": mtime >= last_change,
                 "total": info["total"],
                 "failed": info["failed"],
+                "known_failed": len(known_list),
+                "new_failed": len(new_list) + untracked_fails,
+                "known_failures": known_list[:50],
+                "new_failures": new_list[:50],
                 "skipped": info.get("skipped", 0),
                 "unit": info.get("unit", "tests"),
                 "unknown_total": bool(info.get("unknown_total")),
@@ -186,21 +244,52 @@ def collect_test_evidence(
                 "_mtime": mtime,
             })
     if not sources:
-        return {"level": "NONE", "sources": [],
-                "reason": "No trace of an executed test run was found (JUnit XML, Vitest, PHPUnit/Pest or pytest cache)."}
+        return {
+            "level": "NONE",
+            "sources": [],
+            "reason": "No trace of an executed test run was found (JUnit XML, Vitest, PHPUnit/Pest or pytest cache).",
+            "known_failed": 0,
+            "new_failed": 0,
+            "known_failures": [],
+            "new_failures": [],
+        }
     sources.sort(key=lambda s: -s["_mtime"])
     for s in sources:
         s.pop("_mtime")
     fresh = [s for s in sources if s["after_last_change"]]
     pool = fresh or sources
-    failed = [s for s in pool if s["failed"]]
+    top = pool[0]
+    new_failed_total = max(s["new_failed"] for s in pool)
+    known_failed_total = top["known_failed"]
     if fresh:
-        level = "FRESH_FAIL" if failed else "FRESH_PASS"
-        reason = "A test run wrote its results after the last change of the branch."
+        if new_failed_total:
+            level = "FRESH_FAIL"
+            reason = (
+                f"A test run wrote its results after the last change of the branch "
+                f"({known_failed_total} known, {new_failed_total} new failure(s))."
+                if known_failed_total
+                else "A test run wrote its results after the last change of the branch."
+            )
+        else:
+            level = "FRESH_PASS"
+            reason = (
+                f"A test run wrote its results after the last change of the branch "
+                f"({known_failed_total} known failure(s), 0 new)."
+                if known_failed_total
+                else "A test run wrote its results after the last change of the branch."
+            )
     else:
         level = "STALE"
         reason = "Test results exist, but the code changed after they were written."
-    return {"level": level, "reason": reason, "sources": sources[:5]}
+    return {
+        "level": level,
+        "reason": reason,
+        "sources": sources[:5],
+        "known_failed": known_failed_total,
+        "new_failed": new_failed_total,
+        "known_failures": top["known_failures"],
+        "new_failures": top["new_failures"],
+    }
 
 
 # ---------------------------------------------------------------------------------------------
@@ -242,17 +331,22 @@ def judge_test_claims(claims: dict[str, Any] | None, evidence: dict[str, Any]) -
     sources = evidence.get("sources") or []
     top = sources[0] if sources else None
     if level == "FRESH_FAIL" and top:
+        new_f = evidence.get("new_failed", top["failed"])
+        known_f = evidence.get("known_failed", 0)
+        extra = f" ({known_f} known, {new_f} new)" if known_f else ""
         return {"verdict": "CONTRADICTED",
-                "detail": f"The report says tests passed, but the latest trace shows {top['failed']} failed "
+                "detail": f"The report says tests passed, but the latest trace shows {top['failed']} failed{extra} "
                           f"({top['path']}), written after the last change."}
     if level == "FRESH_PASS" and top:
+        known_f = evidence.get("known_failed", 0)
         mismatch = [n for n in claims.get("passed_counts", [])
                     if top["unit"] == "tests" and not top["unknown_total"] and n != top["total"]]
         if mismatch and top["total"] not in claims.get("passed_counts", []):
             return {"verdict": "COUNT_DIFFERS",
                     "detail": f"The report says {mismatch[0]} tests passed; the trace has {top['total']} "
                               f"({top['path']}). A partial run may explain it."}
-        return {"verdict": "SUPPORTED", "detail": f"The claim is consistent with the fresh trace {top['path']}."}
+        note = f" ({known_f} known failure(s), 0 new)" if known_f else ""
+        return {"verdict": "SUPPORTED", "detail": f"The claim is consistent with the fresh trace {top['path']}{note}."}
     if level == "STALE":
         return {"verdict": "STALE_EVIDENCE",
                 "detail": "The report says tests passed, but the code changed after the only trace was written."}
