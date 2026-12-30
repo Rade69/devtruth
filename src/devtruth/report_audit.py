@@ -157,6 +157,39 @@ def extract_claimed_folders(text: str) -> list[str]:
     return found
 
 
+_COMMAND_SECTION_RE = re.compile(
+    r"\b(?:provjer\w*|komand\w*|testov\w*|izvrš\w*|verifikac\w*|commands?|tests?|verification|checks?|evidence|read[- ]?only|impact)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_read_only_mention(text: str, path_str: str, read_only_words: list[str]) -> bool:
+    """True if every mention of `path_str` is in a test/command section or next to a `read_only_words` token."""
+    words_alt = "|".join(re.escape(w) for w in read_only_words if w.strip())
+    ro_re = re.compile(rf"(?<!\w)(?:{words_alt})(?!\w)", re.IGNORECASE) if words_alt else None
+    in_cmd_section = False
+    section_level = 0
+    saw_mention = False
+    for line in text.splitlines():
+        hm = re.match(r"^(#+)\s+(.*)", line)
+        if hm:
+            lvl = len(hm.group(1))
+            if _COMMAND_SECTION_RE.search(hm.group(2)):
+                in_cmd_section = True
+                section_level = lvl
+            elif in_cmd_section and lvl <= section_level:
+                in_cmd_section = False
+                section_level = 0
+        if path_str in line:
+            saw_mention = True
+            if in_cmd_section:
+                continue
+            if ro_re and ro_re.search(line):
+                continue
+            return False
+    return saw_mention
+
+
 def path_covered_by_folders(path: str, folders: list[str]) -> bool:
     """True if `path` lies underneath any mentioned folder (exact prefix match on `/` boundary)."""
     norm = path.replace("\\", "/").lstrip("./")
@@ -441,6 +474,7 @@ def audit_report(
 
     files_verified: list[dict[str, Any]] = []
     files_not_touched: list[dict[str, Any]] = []
+    files_read_only_skipped = 0
     matched_actual: set[str] = set()
 
     for claimed in claimed_paths:
@@ -456,6 +490,12 @@ def audit_report(
             )
         else:
             exists_in_repo = _file_exists_for_branch(repo, target_branch, wt_path, claimed)
+            if exists_in_repo and (
+                matches_any_glob(claimed, cfg.report_ignore_globs)
+                or _is_read_only_mention(text, claimed, cfg.read_only_words)
+            ):
+                files_read_only_skipped += 1
+                continue
             files_not_touched.append(
                 {
                     "claimed": claimed,
@@ -544,6 +584,7 @@ def audit_report(
             "files_claimed": len(claimed_paths),
             "files_verified": len(files_verified),
             "files_not_touched": len(files_not_touched),
+            "files_read_only_skipped": files_read_only_skipped,
             "unreported_changes": len(unreported_changes),
             "unreported_ignored": len(unreported_ignored),
         },

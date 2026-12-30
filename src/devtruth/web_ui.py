@@ -82,6 +82,7 @@ HTML_PAGE = """<!doctype html>
     .work-card.state-READY_FOR_REVIEW { border-left-color: var(--green); }
     .work-card.state-IN_PROGRESS { border-left-color: var(--yellow); }
     .work-card.state-LONG_LIVED { border-left-color: var(--muted); opacity: .75; }
+    .work-card.state-TRANSFERRED { border-left-color: var(--blue); opacity: .88; }
     .work-card.state-MERGED { border-left-color: var(--blue); opacity: .85; }
     .sum-box { border-top: 1px dashed var(--border); padding-top: 10px; display: grid; gap: 8px; }
     .sum-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -135,6 +136,7 @@ HTML_PAGE = """<!doctype html>
           <button data-filter="NEEDS_ATTENTION">Needs attention</button>
           <button data-filter="READY_FOR_REVIEW">Ready for review</button>
           <button data-filter="IN_PROGRESS">In progress</button>
+          <button data-filter="TRANSFERRED">Transferred</button>
           <button data-filter="MERGED">Merged</button>
           <button data-filter="LONG_LIVED">Long-lived</button>
         </span>
@@ -426,7 +428,7 @@ HTML_PAGE = """<!doctype html>
         return;
       }
       const stCls = (s) => s === "READY_FOR_REVIEW" ? "ok" : (s === "NEEDS_ATTENTION" ? "fail" : (s === "IN_PROGRESS" ? "warn" : "neutral"));
-      const stLabel = (s) => ({NEEDS_ATTENTION: "NEEDS ATTENTION", READY_FOR_REVIEW: "READY FOR REVIEW", IN_PROGRESS: "IN PROGRESS", IDLE: "IDLE", MERGED: "MERGED", LONG_LIVED: "LONG-LIVED BRANCH"}[s] || s);
+      const stLabel = (s) => ({NEEDS_ATTENTION: "NEEDS ATTENTION", READY_FOR_REVIEW: "READY FOR REVIEW", IN_PROGRESS: "IN PROGRESS", IDLE: "IDLE", TRANSFERRED: "TRANSFERRED", MERGED: "MERGED", LONG_LIVED: "LONG-LIVED BRANCH"}[s] || s);
       const modelOpts = `<option value="">— choose a model —</option>` + models.map(m =>
         `<option value="${esc(m.name)}"${m.installed ? "" : " disabled"}>${esc(m.name)}${m.installed ? "" : " (not installed)"}</option>`).join("");
 
@@ -508,6 +510,15 @@ HTML_PAGE = """<!doctype html>
               ${it.diff_findings_summary.block ? badge(it.diff_findings_summary.block + " block", "fail") + " " : ""}
               ${it.diff_findings_summary.warn ? badge(it.diff_findings_summary.warn + " warn", "warn") : ""}
               <span class="muted">${esc((it.diff_findings || []).slice(0, 3).map(f => f.id + " @ " + f.file).join("; "))}</span>
+            </div>` : ""}
+            ${(it.commit_findings_summary && (it.commit_findings_summary.block || it.commit_findings_summary.warn)) ? `<div class="meta-k">Commit rules</div><div>
+              ${it.commit_findings_summary.block ? badge(it.commit_findings_summary.block + " block", "fail") + " " : ""}
+              ${it.commit_findings_summary.warn ? badge(it.commit_findings_summary.warn + " warn", "warn") : ""}
+              <span class="muted">${esc((it.commit_findings || []).slice(0, 2).map(f => f.sha + " " + f.rule).join("; "))}</span>
+            </div>` : ""}
+            ${(it.owned_key_findings && it.owned_key_findings.length) ? `<div class="meta-k">Owned keys</div><div>
+              ${badge(it.owned_key_findings.length + " finding(s)", it.owned_key_findings.some(f => f.severity === "block") ? "fail" : "warn")}
+              <span class="muted">${esc(it.owned_key_findings.slice(0, 2).map(f => f.id + " @ " + f.file).join("; "))}</span>
             </div>` : ""}
 
             ${(it.test_evidence && it.test_evidence.sources && it.test_evidence.sources.length) ? (() => {

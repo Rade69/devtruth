@@ -1275,6 +1275,264 @@ class DevTruthTests(unittest.TestCase):
             self.assertIn("Translations:", text)
             self.assertIn("Tests:", text)
 
+    def test_transferred_and_partially_transferred_and_likely_not_transferred(self) -> None:
+        from devtruth.gate import evaluate_gate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({"default_branch": "main", "base_branch": "main", "risk_paths": ["src/*"]})
+            )
+            (repo / "agent_reports").mkdir()
+
+            # Branch 1: 3 commits, all 3 cherry-picked onto main -> TRANSFERRED (exit 0)
+            _git(repo, "checkout", "-b", "feat/all3")
+            s3 = []
+            for i in range(1, 4):
+                (repo / "src" / f"a{i}.py").write_text(f"v = {i}\n")
+                _git(repo, "add", f"src/a{i}.py")
+                _git(repo, "commit", "-m", f"Add a{i} module")
+                s3.append(_git(repo, "rev-parse", "HEAD"))
+
+            # Branch 2: 3 commits, 2 cherry-picked -> PARTIALLY_TRANSFERRED (exit 1)
+            _git(repo, "checkout", "-b", "feat/two3", "main")
+            s2 = []
+            for i in range(1, 4):
+                (repo / "src" / f"b{i}.py").write_text(f"v = {i}\n")
+                _git(repo, "add", f"src/b{i}.py")
+                _git(repo, "commit", "-m", f"Add b{i} module")
+                s2.append(_git(repo, "rev-parse", "HEAD"))
+
+            # Branch 3: manual conflict resolution -> likely_transferred, MUST NOT be TRANSFERRED
+            _git(repo, "checkout", "-b", "feat/manual", "main")
+            (repo / "src" / "m.py").write_text("original line\n")
+            _git(repo, "add", "src/m.py")
+            _git(repo, "commit", "-m", "Add manual merge change")
+
+            # Advance main so cherry-picks have distinct SHAs
+            _git(repo, "checkout", "main")
+            (repo / "main_step.txt").write_text("advance\n")
+            _git(repo, "add", "main_step.txt")
+            _git(repo, "commit", "-m", "Advance main")
+            for sha in s3:
+                _git(repo, "cherry-pick", sha)
+            for sha in s2[:2]:
+                _git(repo, "cherry-pick", sha)
+            (repo / "src" / "m.py").write_text("manually resolved conflict line\n")
+            _git(repo, "add", "src/m.py")
+            _git(repo, "commit", "-m", "Add manual merge change")
+
+            for slug in ("all3", "two3", "manual"):
+                (repo / "agent_reports" / f"{slug}.md").write_text(
+                    f"---\nagent: agy-1\nwork_status: completed\n---\n# {slug}\nBranch `feat/{slug}`.\n"
+                )
+
+            brief = collect_work_items(repo, branches=["feat/all3", "feat/two3", "feat/manual"])
+            by_b = {i["branch"]: i for i in brief["items"]}
+            self.assertEqual(by_b["feat/all3"]["state"], "TRANSFERRED")
+            self.assertNotEqual(by_b["feat/manual"]["state"], "TRANSFERRED")
+            self.assertEqual(by_b["feat/manual"]["transfer"]["state"], "likely_transferred")
+
+            # --hide-transferred filters out feat/all3 and reports counts
+            hidden = collect_work_items(
+                repo, branches=["feat/all3", "feat/two3", "feat/manual"], hide_transferred=True
+            )
+            self.assertNotIn("feat/all3", [i["branch"] for i in hidden["items"]])
+            self.assertEqual(hidden["counts"]["transferred"], 1)
+            self.assertEqual(hidden["counts"]["transferred_hidden"], 1)
+
+            g_all3 = evaluate_gate(repo, "feat/all3")
+            self.assertEqual(g_all3["verdict"], "TRANSFERRED")
+            self.assertEqual(g_all3["exit_code"], 0)
+            self.assertIn("3 of 3", g_all3["checks"][0]["detail"])
+
+            g_two3 = evaluate_gate(repo, "feat/two3")
+            self.assertEqual(g_two3["verdict"], "PARTIALLY_TRANSFERRED")
+            self.assertEqual(g_two3["exit_code"], 1)
+            self.assertEqual(len(g_two3["untransferred_commits"]), 1)
+            self.assertEqual(g_two3["untransferred_commits"][0]["sha"], s2[2][:9])
+
+            g_manual = evaluate_gate(repo, "feat/manual")
+            self.assertNotEqual(g_manual["verdict"], "TRANSFERRED")
+            self.assertTrue(any("likely_transferred" in n for n in g_manual["notes"]))
+
+    def test_commit_rules_all_checks_and_config_validation(self) -> None:
+        from devtruth.commit_rules import check_commit_rules
+
+        rules = {
+            "severity": "block",
+            "max_subject_chars": 40,
+            "forbid_subject_patterns": [r"^(fix|feat|chore)\("],
+            "forbid_body_patterns": ["Co-Authored-By", "Generated with"],
+            "single_line": True,
+            "imperative_check": True,
+            "imperative_exceptions": ["pass"],
+        }
+        good = [{"sha": "111111111", "subject": "Pass validation check", "body": ""}]
+        self.assertEqual(check_commit_rules(good, rules), [])
+
+        bad = [
+            {"sha": "222222222", "subject": "x" * 45, "body": ""},
+            {"sha": "333333333", "subject": "fix(auth): repair login", "body": ""},
+            {"sha": "444444444", "subject": "Add feature", "body": "Co-Authored-By: Bot\n"},
+            {"sha": "555555555", "subject": "Added new parser", "body": ""},
+            {"sha": "666666666", "subject": "Fixing bug in parser", "body": ""},
+            {"sha": "777777777", "subject": "Updates config file", "body": ""},
+        ]
+        hits = check_commit_rules(bad, rules)
+        found_rules = {(h["sha"], h["rule"]) for h in hits}
+        self.assertIn(("222222222", "max_subject_chars"), found_rules)
+        self.assertIn(("333333333", "forbid_subject_patterns"), found_rules)
+        self.assertIn(("444444444", "single_line"), found_rules)
+        self.assertIn(("444444444", "forbid_body_patterns"), found_rules)
+        self.assertIn(("555555555", "imperative_check"), found_rules)
+        self.assertIn(("666666666", "imperative_check"), found_rules)
+        self.assertIn(("777777777", "imperative_check"), found_rules)
+
+        # Unknown key inside commit_rules raises ValueError
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({"commit_rules": {"bogus": True}})
+            )
+            with self.assertRaises(ValueError):
+                load_config(repo)
+
+    def test_owned_key_files_detects_removed_changed_and_sibling_mismatch(self) -> None:
+        from devtruth.owned_keys import scan_owned_key_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "lang").mkdir()
+            base_json = {"keep": "Keep", "old": "Old", "edit": "Before"}
+            for lc in ("bs", "en", "hr"):
+                (repo / "lang" / f"{lc}.json").write_text(json.dumps(base_json))
+            _git(repo, "add", "lang")
+            _git(repo, "commit", "-m", "Add base translations")
+
+            _git(repo, "checkout", "-b", "feat/lang-bad")
+            (repo / "lang" / "bs.json").write_text(json.dumps({"keep": "Keep", "edit": "After", "new_k": "Novi"}))
+            (repo / "lang" / "en.json").write_text(json.dumps({"keep": "Keep", "old": "Old", "edit": "Before", "new_k": "New"}))
+            # hr.json untouched -> +0 vs +1 mismatch!
+            _git(repo, "add", "lang")
+            _git(repo, "commit", "-m", "Update subset of translations")
+
+            hits = scan_owned_key_files(repo, "main", "feat/lang-bad", ["lang/*.json"], severity="block")
+            ids = {h["id"] for h in hits}
+            self.assertIn("removed-key", ids)
+            self.assertIn("changed-key", ids)
+            self.assertIn("key-count-mismatch", ids)
+            self.assertTrue(all(h["severity"] == "block" for h in hits))
+
+            # Clean additive change across all 3 siblings -> 0 findings
+            _git(repo, "checkout", "-b", "feat/lang-ok", "main")
+            good_json = {**base_json, "added": "Value"}
+            for lc in ("bs", "en", "hr"):
+                (repo / "lang" / f"{lc}.json").write_text(json.dumps(good_json))
+            _git(repo, "add", "lang")
+            _git(repo, "commit", "-m", "Add translation key to all languages")
+            self.assertEqual(scan_owned_key_files(repo, "main", "feat/lang-ok", ["lang/*.json"]), [])
+
+    def test_gate_all_and_brief_summary_counters(self) -> None:
+        from devtruth.gate import evaluate_gate_all
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "docs" / "agent-tasks").mkdir(parents=True)
+            (repo / "agent_reports").mkdir()
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({
+                    "default_branch": "main",
+                    "base_branch": "main",
+                    "risk_paths": ["app/Auth/*"],
+                    "review_chain": ["claude"],
+                })
+            )
+
+            # Transferred branch
+            _git(repo, "checkout", "-b", "feat/tr")
+            (repo / "tr.txt").write_text("tr\n")
+            _git(repo, "add", "tr.txt")
+            _git(repo, "commit", "-m", "Add transferred")
+            tr_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Active risky branch without review
+            _git(repo, "checkout", "-b", "feat/rk", "main")
+            (repo / "app" / "Auth").mkdir(parents=True)
+            (repo / "app" / "Auth" / "X.php").write_text("<?php\n")
+            _git(repo, "add", "app/Auth/X.php")
+            _git(repo, "commit", "-m", "Add auth change")
+
+            _git(repo, "checkout", "main")
+            (repo / "adv.txt").write_text("adv\n")
+            _git(repo, "add", "adv.txt")
+            _git(repo, "commit", "-m", "Advance main")
+            _git(repo, "cherry-pick", tr_sha)
+
+            (repo / "docs" / "agent-tasks" / "T-1-tr.md").write_text("# T-1\nBranch `feat/tr`.\n")
+            (repo / "docs" / "agent-tasks" / "T-2-rk.md").write_text("# T-2\nBranch `feat/rk`.\n")
+            (repo / "agent_reports" / "T-2-rk.md").write_text(
+                "---\nagent: agy-1\nwork_status: completed\ntasks:\n  - T-2\n---\n# T-2\nBranch `feat/rk`.\n"
+            )
+
+            brief = collect_work_items(repo)
+            self.assertEqual(brief["summary"]["transferred"], 1)
+            self.assertEqual(brief["summary"]["risky_without_review"], 1)
+            self.assertEqual(brief["summary"]["not_ready"], 1)
+
+            ga = evaluate_gate_all(repo, include_transferred=False)
+            self.assertEqual([r["branch"] for r in ga["rows"]], ["feat/rk"])
+            self.assertEqual(ga["worst_exit_code"], 2)
+
+            ga_inc = evaluate_gate_all(repo, include_transferred=True)
+            self.assertEqual({r["branch"] for r in ga_inc["rows"]}, {"feat/rk", "feat/tr"})
+
+    def test_read_only_and_ignored_mentions_suppressed_in_check_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "tests" / "Feature" / "Central").mkdir(parents=True)
+            (repo / "tests" / "Feature" / "Central" / "TranslationsTest.php").write_text("<?php\n")
+            (repo / "docs").mkdir()
+            (repo / "docs" / "guide.md").write_text("# guide\n")
+            (repo / "lang").mkdir()
+            (repo / "lang" / "bs.json").write_text("{}\n")
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({"report_ignore_globs": ["lang/*"]})
+            )
+            _git(repo, "add", "tests", "docs", "lang")
+            _git(repo, "commit", "-m", "Add baseline files")
+
+            _git(repo, "checkout", "-b", "feat/ro")
+            (repo / "src" / "new.py").write_text("x = 1\n")
+            _git(repo, "add", "src/new.py")
+            _git(repo, "commit", "-m", "Add new file")
+            sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+            _git(repo, "checkout", "main")
+
+            rep = repo / "rep.md"
+            rep.write_text(
+                f"# Report\nBranch `feat/ro`. Commit `{sha}` changed `src/new.py`.\n"
+                "Pročitano: `docs/guide.md`. Ignorisan: `lang/bs.json`.\n\n"
+                "## Provjere\n- `pest-lock.sh tests/Feature/Central/TranslationsTest.php` -> exit 0\n"
+            )
+            audit = audit_report(repo, rep)
+            self.assertEqual(audit["verdict"], "VERIFIED")
+            self.assertEqual(audit["files_not_touched"], [])
+            self.assertEqual(audit["summary"]["files_read_only_skipped"], 3)
+
+            # Nonexistent file is NEVER suppressed
+            rep_miss = repo / "rep_miss.md"
+            rep_miss.write_text(
+                f"# Report\nBranch `feat/ro`. Commit `{sha}` changed `src/new.py`.\n\n"
+                "## Provjere\n- `src/does_not_exist.py`\n"
+            )
+            audit_m = audit_report(repo, rep_miss)
+            self.assertEqual(audit_m["verdict"], "CLAIM_MISMATCH")
+
 
 if __name__ == "__main__":
     unittest.main()

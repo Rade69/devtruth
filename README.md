@@ -100,10 +100,10 @@ only as good as the tests: it shows these tests, in this environment, not that t
 | command | what it does |
 |---|---|
 | `devtruth` / `devtruth ui` | web page for the project you are in |
-| `devtruth brief` | the same overview in the terminal (`--json` for machine output) |
+| `devtruth brief` | the same overview in the terminal (`--json`, `--hide-transferred`) |
 | `devtruth status` | state of the repo, worktrees, branches and conflicts |
 | `devtruth check-report <file>` | check one Markdown report against its branch in Git (`--branch`, `--base`, `--exit-code`; recognizes cherry-picked commits) |
-| `devtruth gate <T-NN\|branch>` | pre-transfer gate (`READY` / `READY_WITH_NOTES` / `NOT_READY`, exit `0`/`1`/`2`, `--json`) |
+| `devtruth gate <T-NN\|branch>` | pre-transfer gate (`READY` / `TRANSFERRED` / `PARTIALLY_TRANSFERRED` / `READY_WITH_NOTES` / `NOT_READY`, exit `0`/`1`/`2`, `--all`, `--include-transferred`, `--json`) |
 | `devtruth review-brief <T-NN\|branch>` | plain-text briefing packet for an independent reviewer (no model) |
 | `devtruth evidence <branch>` | evidence packet for a branch (plain text: facts + task + report) |
 | `devtruth summarize <branch> --model claude` | summary via the chosen model + mechanical check |
@@ -130,6 +130,10 @@ All commands accept `--repo <path>` (default: the current folder).
 | `report_ignore_globs` | globs excluded from the "report does not mention N of M files" warning (default: `[]`) |
 | `diff_rules` | list of `{id, pattern, paths?, target?, severity: info\|warn\|block, message}` checked on added diff lines / paths |
 | `known_failures` | list of test names or glob patterns treated as known baseline failures (shown, not hidden; only new failures cause `FRESH_FAIL`) |
+| `hide_transferred` | hide `TRANSFERRED` cards in `brief` by default (default: `false`; also `--hide-transferred`) |
+| `commit_rules` | optional commit policy `{severity: warn\|block, max_subject_chars, forbid_subject_patterns, forbid_body_patterns, single_line, imperative_check, imperative_exceptions}` (disabled by default) |
+| `owned_key_files`, `owned_key_severity` | glob list of JSON files (e.g. `["lang/*.json"]`) checked for removed/changed keys and sibling key-count parity (`warn` or `block`) |
+| `read_only_words` | words marking a file mention in a report as read-only / command reference (default: `["pušteno", "pročitano", "ran", "read", "referenced"]`) |
 | `review_chain` | e.g. `["claude", "codex"]`: who must review a risky task (a report of type `review`) |
 | `reviewers` | regex list of qualifying reviewer agent names (e.g. `["^pi-\\d+$", "^agy-\\d+$", "^claude$", "^codex$"]`) |
 | `review_independent` | only count a review if its agent differs from the implementation agent (default: `true`) |
@@ -155,6 +159,17 @@ Example for a cherry-pick workflow with independent agent reviews and implemente
   "risk_exclude": ["*/CONTEXT.md", "docs/*", "lang/*"],
   "report_ignore_globs": ["lang/*", "*/CONTEXT.md", "tests/*"],
   "known_failures": ["tests/Feature/Tenant/Authorization/*"],
+  "hide_transferred": false,
+  "commit_rules": {
+    "severity": "warn",
+    "max_subject_chars": 72,
+    "forbid_subject_patterns": ["^(fix|feat|chore)\\("],
+    "forbid_body_patterns": ["Co-Authored-By", "Generated with"],
+    "single_line": true,
+    "imperative_check": true
+  },
+  "owned_key_files": ["lang/*.json"],
+  "owned_key_severity": "warn",
   "reviewers": ["^pi-\\d+$", "^agy-\\d+$", "^claude$", "^codex$"],
   "review_independent": true
 }

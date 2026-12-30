@@ -1,7 +1,8 @@
-"""Pre-transfer gate (`devtruth gate <T-NN|branch>`).
+"""Pre-transfer gate (`devtruth gate <T-NN|branch>` and `devtruth gate --all`).
 
-Reports facts across six deterministic checks (a)-(f) and summarizes whether a branch is
-`READY`, `READY_WITH_NOTES` or `NOT_READY`. It never merges, approves, or decides for the owner.
+Reports facts across deterministic checks (a)-(h) and summarizes whether a branch is
+`READY`, `TRANSFERRED`, `PARTIALLY_TRANSFERRED`, `READY_WITH_NOTES` or `NOT_READY`.
+It never merges, approves, or decides for the owner.
 """
 
 from __future__ import annotations
@@ -9,34 +10,155 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from devtruth.git_truth import run_git
 from devtruth.report_audit import audit_report
 from devtruth.work_items import collect_work_items, resolve_branch_target
 
 EXIT_CODES = {
     "READY": 0,
+    "TRANSFERRED": 0,
     "READY_WITH_NOTES": 1,
+    "PARTIALLY_TRANSFERRED": 1,
     "NOT_READY": 2,
 }
 
 
-def evaluate_gate(repo_path: Path, target: str) -> dict[str, Any]:
-    """Evaluate checks (a)-(f) for a task key or branch name."""
-    repo = repo_path.resolve()
-    branch = resolve_branch_target(repo, target)
-    data = collect_work_items(repo, branches=[branch], ignore=[])
-    if not data["items"]:
-        raise ValueError(f"Branch `{branch}` does not exist in {repo}.")
-    item = data["items"][0]
+def _untransferred_commits(repo: Path, base_ref: str | None, branch: str, transfer: dict[str, Any]) -> list[dict[str, str]]:
+    """Return list of commits on `branch` above `base_ref` that are not exact patch-id transferred."""
+    if not base_ref or base_ref == branch:
+        return []
+    matched_patch = {m["sha"] for m in (transfer.get("matched") or []) if m.get("match") == "patch" and m.get("sha")}
+    matched_subj = {m["sha"]: m.get("as") for m in (transfer.get("matched") or []) if m.get("match") == "subject" and m.get("sha")}
+    ok, out, _ = run_git(repo, ["log", "--format=%H%x00%s", f"{base_ref}..{branch}"])
+    if not ok or not out.strip():
+        return []
+    pending: list[dict[str, str]] = []
+    for line in out.splitlines():
+        parts = line.split("\x00", 1)
+        if len(parts) < 2:
+            continue
+        sha, subj = parts[0].strip(), parts[1].strip()
+        short = sha[:9]
+        if any(short.startswith(m) or m.startswith(short) for m in matched_patch):
+            continue
+        likely_as = next((v for k, v in matched_subj.items() if short.startswith(k) or k.startswith(short)), None)
+        pending.append({
+            "sha": short,
+            "subject": subj,
+            "status": "likely_transferred" if likely_as else "pending",
+            "likely_as": likely_as or "",
+        })
+    return pending
+
+
+def _primary_reason(verdict: str, checks: list[dict[str, Any]]) -> str:
+    if verdict == "TRANSFERRED":
+        return "transferred"
+    if verdict == "PARTIALLY_TRANSFERRED":
+        return "partial"
+    if verdict == "READY":
+        return "clean"
+    order = {"merge": "conflict", "report": "report", "tests": "tests", "review": "review",
+             "worktree": "dirty", "diff_rules": "diff_rules", "commit_rules": "commit_rules",
+             "owned_keys": "owned_keys", "transfer": "likely"}
+    for wanted_status in ("fail", "warn"):
+        for c in checks:
+            if c.get("status") == wanted_status:
+                if c.get("name") == "tests" and "STALE" in (c.get("detail") or ""):
+                    return "stale"
+                return order.get(c.get("name", ""), c.get("name", "notes"))
+    return "notes"
+
+
+def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: str | None) -> dict[str, Any]:
+    branch = item["branch"]
     git = item["git"]
+    transfer = item.get("transfer") or {}
+    t_state = transfer.get("state", "none")
+    integration_ref = transfer.get("integration_ref") or base_branch or git.get("base_ref") or "base"
+
+    # Fast-path: ALL commits already transferred by exact patch-id -> TRANSFERRED (exit 0)
+    if t_state == "transferred":
+        n = transfer.get("transferred", 0)
+        checks = [{
+            "id": "t", "name": "transfer", "status": "pass",
+            "detail": f"{n} of {n} commit(s) transferred to `{integration_ref}` (patch-id match); conflict and review checks skipped",
+        }]
+        return {
+            "repo_path": str(repo),
+            "target": target,
+            "task_key": item.get("task_key"),
+            "title": item.get("title"),
+            "branch": branch,
+            "head_sha": item.get("head_sha"),
+            "base_ref": git.get("base_ref"),
+            "transfer_state": t_state,
+            "verdict": "TRANSFERRED",
+            "exit_code": EXIT_CODES["TRANSFERRED"],
+            "primary_reason": "transferred",
+            "checks": checks,
+            "untransferred_commits": [],
+            "diff_findings": [],
+            "commit_findings": [],
+            "owned_key_findings": [],
+            "notes": [],
+            "note": "Facts only; merge/transfer approval belongs to the owner.",
+        }
+
+    # Partial transfer: some exact patch-ids transferred, some still pending/likely -> PARTIALLY_TRANSFERRED (exit 1)
+    if t_state == "partial":
+        tr_n = transfer.get("transferred", 0)
+        lk_n = transfer.get("likely", 0)
+        pd_n = transfer.get("pending", 0)
+        total_n = tr_n + lk_n + pd_n
+        untransferred = _untransferred_commits(repo, integration_ref, branch, transfer)
+        checks = [{
+            "id": "t", "name": "transfer", "status": "warn",
+            "detail": (
+                f"{tr_n} of {total_n} commit(s) transferred to `{integration_ref}` "
+                f"({lk_n} likely by subject, {pd_n} pending)"
+            ),
+            "untransferred_commits": untransferred,
+        }]
+        return {
+            "repo_path": str(repo),
+            "target": target,
+            "task_key": item.get("task_key"),
+            "title": item.get("title"),
+            "branch": branch,
+            "head_sha": item.get("head_sha"),
+            "base_ref": git.get("base_ref"),
+            "transfer_state": t_state,
+            "verdict": "PARTIALLY_TRANSFERRED",
+            "exit_code": EXIT_CODES["PARTIALLY_TRANSFERRED"],
+            "primary_reason": "partial",
+            "checks": checks,
+            "untransferred_commits": untransferred,
+            "diff_findings": item.get("diff_findings") or [],
+            "commit_findings": item.get("commit_findings") or [],
+            "owned_key_findings": item.get("owned_key_findings") or [],
+            "notes": [],
+            "note": "Facts only; merge/transfer approval belongs to the owner.",
+        }
+
     te = item.get("test_evidence") or {}
     verify = item.get("verify") or {}
     report = item.get("report")
     risk = item.get("risk") or {}
-    chain = item.get("review_chain") or {}
     diff_findings = item.get("diff_findings") or []
     diff_sum = item.get("diff_findings_summary") or {"block": 0, "warn": 0, "info": 0}
+    commit_findings = item.get("commit_findings") or []
+    commit_sum = item.get("commit_findings_summary") or {"block": 0, "warn": 0}
+    owned_findings = item.get("owned_key_findings") or []
 
     checks: list[dict[str, Any]] = []
+    notes: list[str] = []
+
+    if t_state == "likely_transferred":
+        lk_n = transfer.get("likely", 0)
+        notes.append(
+            f"likely_transferred: {lk_n} commit(s) matched `{integration_ref}` by subject only (patch differs; NOT marked TRANSFERRED)."
+        )
 
     # (a) Test trace fresh and no NEW failures
     te_level = te.get("level", "NONE")
@@ -85,7 +207,6 @@ def evaluate_gate(repo_path: Path, target: str) -> dict[str, Any]:
         })
 
     # (b) Report exists, check-report has no CLAIM_MISMATCH, work_status not blocked
-    audit: dict[str, Any] | None = None
     if not report:
         checks.append({
             "id": "b", "name": "report", "status": "fail",
@@ -174,7 +295,7 @@ def evaluate_gate(repo_path: Path, target: str) -> dict[str, Any]:
     # (e) Merge vs base branch without conflicts
     merge = git.get("merge_vs_default") or {}
     outcome = merge.get("outcome") or "UNKNOWN"
-    base_label = data.get("base_branch") or git.get("base_ref") or "base"
+    base_label = base_branch or git.get("base_ref") or "base"
     if outcome == "CONFLICT":
         cpaths = merge.get("conflicted_paths") or []
         checks.append({
@@ -213,6 +334,35 @@ def evaluate_gate(repo_path: Path, target: str) -> dict[str, Any]:
             "detail": "no blocking or warning diff rule hits",
         })
 
+    # (g) commit_rules (only reported when findings exist)
+    if commit_sum.get("block", 0) > 0:
+        checks.append({
+            "id": "g", "name": "commit_rules", "status": "fail",
+            "detail": f"{commit_sum['block']} blocking commit rule violation(s)",
+            "findings": commit_findings[:20],
+        })
+    elif commit_sum.get("warn", 0) > 0:
+        checks.append({
+            "id": "g", "name": "commit_rules", "status": "warn",
+            "detail": f"{commit_sum['warn']} commit rule warning(s)",
+            "findings": commit_findings[:20],
+        })
+
+    # (h) owned_key_files (only reported when findings exist)
+    ok_blocks = sum(1 for f in owned_findings if f.get("severity") == "block")
+    if ok_blocks:
+        checks.append({
+            "id": "h", "name": "owned_keys", "status": "fail",
+            "detail": f"{ok_blocks} blocking owned-key violation(s)",
+            "findings": owned_findings[:20],
+        })
+    elif owned_findings:
+        checks.append({
+            "id": "h", "name": "owned_keys", "status": "warn",
+            "detail": f"{len(owned_findings)} owned-key warning(s)",
+            "findings": owned_findings[:20],
+        })
+
     if any(c["status"] == "fail" for c in checks):
         verdict = "NOT_READY"
     elif any(c["status"] == "warn" for c in checks):
@@ -220,7 +370,6 @@ def evaluate_gate(repo_path: Path, target: str) -> dict[str, Any]:
     else:
         verdict = "READY"
 
-    notes: list[str] = []
     if item.get("implementer_check"):
         notes.append(item["implementer_check"]["message"])
 
@@ -232,10 +381,55 @@ def evaluate_gate(repo_path: Path, target: str) -> dict[str, Any]:
         "branch": branch,
         "head_sha": item.get("head_sha"),
         "base_ref": git.get("base_ref"),
+        "transfer_state": t_state,
         "verdict": verdict,
         "exit_code": EXIT_CODES[verdict],
+        "primary_reason": _primary_reason(verdict, checks),
         "checks": checks,
+        "untransferred_commits": [],
         "diff_findings": diff_findings,
+        "commit_findings": commit_findings,
+        "owned_key_findings": owned_findings,
         "notes": notes,
         "note": "Facts only; merge/transfer approval belongs to the owner.",
+    }
+
+
+def evaluate_gate(repo_path: Path, target: str) -> dict[str, Any]:
+    """Evaluate gate checks for a task key or branch name."""
+    repo = repo_path.resolve()
+    branch = resolve_branch_target(repo, target)
+    data = collect_work_items(repo, branches=[branch], ignore=[], hide_transferred=False)
+    if not data["items"]:
+        raise ValueError(f"Branch `{branch}` does not exist in {repo}.")
+    return _evaluate_item(repo, target, data["items"][0], data.get("base_branch"))
+
+
+def evaluate_gate_all(repo_path: Path, include_transferred: bool = False, limit: int = 30) -> dict[str, Any]:
+    """Run gate across all active task/report branches and return a summary table payload."""
+    repo = repo_path.resolve()
+    data = collect_work_items(repo, limit=limit, hide_transferred=False)
+    rows: list[dict[str, Any]] = []
+    for item in data["items"]:
+        if item["git"].get("long_lived") or item["git"].get("merged"):
+            continue
+        if not (item.get("task_file") or item.get("report")):
+            continue
+        if not include_transferred and item.get("state") == "TRANSFERRED":
+            continue
+        g = _evaluate_item(repo, item.get("task_key") or item["branch"], item, data.get("base_branch"))
+        rows.append({
+            "task_key": g.get("task_key") or "—",
+            "branch": g["branch"],
+            "verdict": g["verdict"],
+            "primary_reason": g["primary_reason"],
+            "exit_code": g["exit_code"],
+        })
+    worst = max((r["exit_code"] for r in rows), default=0)
+    return {
+        "repo_path": str(repo),
+        "base_branch": data.get("base_branch"),
+        "include_transferred": include_transferred,
+        "rows": rows,
+        "worst_exit_code": worst,
     }

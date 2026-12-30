@@ -277,7 +277,13 @@ def _print_report_audit(result: dict[str, Any]) -> int:
 
 
 def _print_gate(gate: dict[str, Any]) -> int:
-    v_color = {"READY": "32", "READY_WITH_NOTES": "33", "NOT_READY": "31"}.get(gate["verdict"], "0")
+    v_color = {
+        "READY": "32",
+        "TRANSFERRED": "34",
+        "PARTIALLY_TRANSFERRED": "33",
+        "READY_WITH_NOTES": "33",
+        "NOT_READY": "31",
+    }.get(gate["verdict"], "0")
     key = f"[{gate['task_key']}] " if gate.get("task_key") else ""
     print(_c(f"GATE: {key}{gate['branch']} @ {gate['head_sha']}", "1"))
     print(f"VERDICT: {_c(gate['verdict'], v_color)}  (base: {gate.get('base_ref') or '—'})\n")
@@ -285,10 +291,17 @@ def _print_gate(gate: dict[str, Any]) -> int:
     s_label = {"pass": "[PASS]", "warn": "[WARN]", "fail": "[FAIL]"}
     for c in gate["checks"]:
         badge = _c(s_label.get(c["status"], c["status"].upper()), s_color.get(c["status"], "0"))
-        print(f"  ({c['id']}) {badge} {c['name']:<11} {c['detail']}")
+        print(f"  ({c['id']}) {badge} {c['name']:<12} {c['detail']}")
         for f in (c.get("findings") or [])[:5]:
-            loc = f"{f['file']}:{f['line']}" if f.get("line") else f["file"]
-            print(f"        - [{f['severity'].upper()}] {f['id']} @ {loc}: {f['message']}")
+            if "file" in f:
+                loc = f"{f['file']}:{f['line']}" if f.get("line") else f["file"]
+                print(f"        - [{f['severity'].upper()}] {f['id']} @ {loc}: {f['message']}")
+            else:
+                print(f"        - [{f['severity'].upper()}] {f.get('sha', '')} {f.get('rule', '')}: {f['message']}")
+        for uc in (c.get("untransferred_commits") or [])[:10]:
+            tag = "LIKELY" if uc["status"] == "likely_transferred" else "PENDING"
+            extra = f" (subject matches {uc['likely_as']})" if uc.get("likely_as") else ""
+            print(f"        - [{tag}] {uc['sha']} {uc['subject']}{extra}")
         for nf in (c.get("new_failures") or [])[:5]:
             print(f"        - NEW FAIL: {nf}")
         for kf in (c.get("known_failures") or [])[:5]:
@@ -303,6 +316,25 @@ def _print_gate(gate: dict[str, Any]) -> int:
     return int(gate["exit_code"])
 
 
+def _print_gate_all(payload: dict[str, Any]) -> int:
+    rows = payload["rows"]
+    if not rows:
+        print("No active task branches found.")
+        return 0
+    v_color = {
+        "READY": "32",
+        "TRANSFERRED": "34",
+        "PARTIALLY_TRANSFERRED": "33",
+        "READY_WITH_NOTES": "33",
+        "NOT_READY": "31",
+    }
+    print(_c(f"{'TASK':<8} {'BRANCH':<36} {'VERDICT':<22} REASON", "1"))
+    for r in rows:
+        v = _c(f"{r['verdict']:<22}", v_color.get(r["verdict"], "0"))
+        print(f"{r['task_key']:<8} {r['branch']:<36} {v} {r['primary_reason']}")
+    return int(payload["worst_exit_code"])
+
+
 def _print_brief(brief: dict[str, Any]) -> int:
     counts = brief["counts"]
     print(_c(f"DEVTRUTH OVERVIEW: {brief['repo_path']}", "1"))
@@ -311,13 +343,17 @@ def _print_brief(brief: dict[str, Any]) -> int:
         f"{_c(str(counts['needs_attention']) + ' need attention', '31')}  |  "
         f"{_c(str(counts['ready_for_review']) + ' ready for review', '32')}  |  "
         f"{_c(str(counts['in_progress']) + ' in progress', '33')}  |  "
+        f"{_c(str(counts.get('transferred', 0)) + ' transferred', '34')}  |  "
         f"{_c(str(counts.get('merged', 0)) + ' merged', '34')}\n"
     )
+    if counts.get("transferred_hidden"):
+        print(_c(f"  ({counts['transferred_hidden']} transferred item(s) hidden)\n", "90"))
     state_colors = {
         "NEEDS_ATTENTION": "31",
         "READY_FOR_REVIEW": "32",
         "IN_PROGRESS": "33",
         "IDLE": "90",
+        "TRANSFERRED": "34",
         "MERGED": "34",
         "LONG_LIVED": "90",
     }
@@ -376,6 +412,17 @@ def _print_brief(brief: dict[str, Any]) -> int:
                 + _c(f"{df_sum.get('block', 0)} block", "31" if df_sum.get("block") else "90")
                 + f", {df_sum.get('warn', 0)} warn, {df_sum.get('info', 0)} info"
             )
+        cf_sum = it.get("commit_findings_summary") or {}
+        if cf_sum.get("block") or cf_sum.get("warn"):
+            print(
+                f"  Commits:   "
+                + _c(f"{cf_sum.get('block', 0)} block", "31" if cf_sum.get("block") else "90")
+                + f", {cf_sum.get('warn', 0)} warn"
+            )
+        ok_f = it.get("owned_key_findings") or []
+        if ok_f:
+            ok_b = sum(1 for f in ok_f if f.get("severity") == "block")
+            print(f"  OwnedKeys: {ok_b} block, {len(ok_f) - ok_b} warn")
         if it["task_file"]:
             print(f"  Task:      {it['task_file']}")
         g = it["git"]
@@ -410,6 +457,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_brief.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
     p_brief.add_argument("--limit", type=int, default=12, help="Number of newest items (default: 12).")
+    p_brief.add_argument("--hide-transferred", action="store_true", help="Hide items whose commits are all transferred.")
     p_brief.add_argument("--json", action="store_true", help="Print strict JSON.")
 
     p_ev = sub.add_parser(
@@ -475,9 +523,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--json", action="store_true", help="Print strict JSON.")
 
     p_gate = sub.add_parser(
-        "gate", help="Pre-transfer gate for a task key or branch: READY / READY_WITH_NOTES / NOT_READY."
+        "gate", help="Pre-transfer gate for a task key or branch: READY / TRANSFERRED / PARTIALLY_TRANSFERRED / READY_WITH_NOTES / NOT_READY."
     )
-    p_gate.add_argument("target", help="Task key (e.g. T-547) or local branch name.")
+    p_gate.add_argument("target", nargs="?", default=None, help="Task key (e.g. T-547) or local branch name.")
+    p_gate.add_argument("--all", action="store_true", help="Check all active task/report branches in one table.")
+    p_gate.add_argument("--include-transferred", action="store_true", help="With --all, also list TRANSFERRED branches.")
     p_gate.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
     p_gate.add_argument("--json", action="store_true", help="Print strict JSON.")
 
@@ -511,7 +561,8 @@ def main(argv: list[str] | None = None) -> int:
     repo = Path(args.repo).resolve()
 
     if args.command == "brief":
-        brief = collect_work_items(repo, limit=args.limit)
+        hide = True if args.hide_transferred else None
+        brief = collect_work_items(repo, limit=args.limit, hide_transferred=hide)
         if args.json:
             print(json.dumps(brief, indent=2, ensure_ascii=False))
             return 0
@@ -632,8 +683,17 @@ def main(argv: list[str] | None = None) -> int:
         return _print_status(payload)
 
     if args.command == "gate":
-        from devtruth.gate import evaluate_gate
+        from devtruth.gate import evaluate_gate, evaluate_gate_all
 
+        if args.all:
+            payload = evaluate_gate_all(repo, include_transferred=args.include_transferred)
+            if args.json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+                return int(payload["worst_exit_code"])
+            return _print_gate_all(payload)
+        if not args.target:
+            print("ERROR: pass a task key / branch name, or use --all.", file=sys.stderr)
+            return 2
         try:
             gate = evaluate_gate(repo, args.target)
         except ValueError as exc:

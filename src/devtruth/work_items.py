@@ -28,8 +28,10 @@ from devtruth.git_truth import (
     run_git,
 )
 from devtruth.herdr import assign_to_worktrees, live_terminals
+from devtruth.commit_rules import scan_branch_commit_rules, summarize_findings as summarize_commit_findings
 from devtruth.config import ProjectConfig, branch_hint_re, load_config, matches_any_glob
 from devtruth.diff_rules import scan_diff_rules, summarize_diff_findings
+from devtruth.owned_keys import scan_owned_key_files
 from devtruth.report_audit import (
     extract_claimed_commits,
     extract_claimed_folders,
@@ -731,6 +733,19 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
     elif df_sum.get("warn"):
         facts.append(f"diff rules: {df_sum['warn']} warning(s)")
 
+    cf_sum = item.get("commit_findings_summary") or {}
+    if cf_sum.get("block"):
+        issues.append(f"commit rules: {cf_sum['block']} block hit(s)")
+    elif cf_sum.get("warn"):
+        facts.append(f"commit rules: {cf_sum['warn']} warning(s)")
+
+    ok_findings = item.get("owned_key_findings") or []
+    ok_blocks = sum(1 for f in ok_findings if f.get("severity") == "block")
+    if ok_blocks:
+        issues.append(f"owned keys: {ok_blocks} block hit(s)")
+    elif ok_findings:
+        facts.append(f"owned keys: {len(ok_findings)} warning(s)")
+
     tc = item.get("test_claim_check") or {}
     if tc.get("verdict") in ("CONTRADICTED", "COUNT_DIFFERS", "STALE_EVIDENCE"):
         issues.append("test claim: " + tc["detail"])
@@ -772,11 +787,30 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
     if git.get("merged"):
         state = "MERGED"
         facts.append(f"the branch is already merged into `{git['default_ref']}`")
+    elif (item.get("transfer") or {}).get("state") == "transferred":
+        tr = item["transfer"]
+        n = tr.get("transferred", 0)
+        msg = (
+            f"{n} of {n} commit(s) already transferred to `{tr.get('integration_ref') or git['base_ref']}` "
+            "(patch-id match); conflict and review checks skipped"
+        )
+        if chain.get("qualified_reviews"):
+            rev_labels = []
+            for qr in chain["qualified_reviews"]:
+                lbl = qr.get("agent") or qr["path"]
+                fd = qr.get("findings")
+                if fd and "critical" in fd:
+                    lbl += f" ({fd['critical']}C/{fd['important']}I/{fd['minor']}M)"
+                rev_labels.append(lbl)
+            msg += "; reviewed by: " + ", ".join(rev_labels)
+        return "TRANSFERRED", msg + "."
     elif (
         merge_outcome == "CONFLICT"
         or vf == "FRESH_FAIL"
         or te_level == "FRESH_FAIL"
         or df_sum.get("block", 0) > 0
+        or cf_sum.get("block", 0) > 0
+        or ok_blocks > 0
         or tc.get("verdict") in ("CONTRADICTED", "STALE_EVIDENCE")
         or (cross and cross["status"] == "CLAIM_MISMATCH")
     ):
@@ -820,6 +854,7 @@ def collect_work_items(
     limit: int = 12,
     branches: list[str] | None = None,
     ignore: list[str] | None = None,
+    hide_transferred: bool | None = None,
 ) -> dict[str, Any]:
     """Build the list of unified WorkItem cards for the most recent real work in the repo.
 
@@ -1164,13 +1199,40 @@ def collect_work_items(
             )
         )
         has_work_docs = bool(item.get("task_file") or item.get("report") or item.get("reviews"))
+        is_transferred = (item.get("transfer") or {}).get("state") == "transferred"
+        active_with_docs = (
+            has_work_docs
+            and not is_transferred
+            and not item["git"].get("long_lived")
+            and not item["git"].get("merged")
+            and item["git"].get("commit_count", 0) > 0
+        )
         diff_findings = (
             scan_diff_rules(resolved, item["git"].get("base_ref"), item["branch"], cfg.diff_rules)
-            if has_work_docs and not item["git"].get("long_lived") and not item["git"].get("merged") and item["git"].get("commit_count", 0) > 0
+            if active_with_docs
             else []
         )
         item["diff_findings"] = diff_findings
         item["diff_findings_summary"] = summarize_diff_findings(diff_findings)
+        commit_findings = (
+            scan_branch_commit_rules(resolved, item["git"].get("base_ref"), item["branch"], cfg.commit_rules)
+            if active_with_docs and cfg.commit_rules
+            else []
+        )
+        item["commit_findings"] = commit_findings
+        item["commit_findings_summary"] = summarize_commit_findings(commit_findings)
+        owned_key_findings = (
+            scan_owned_key_files(
+                resolved,
+                item["git"].get("base_ref"),
+                item["branch"],
+                cfg.owned_key_files,
+                severity=cfg.owned_key_severity,
+            )
+            if active_with_docs and cfg.owned_key_files
+            else []
+        )
+        item["owned_key_findings"] = owned_key_findings
         proof = None if item["git"].get("long_lived") or item["git"].get("merged") else read_proof(resolved, item["branch"])
         item["proof"] = proof
         if proof and not item["git"]["dirty_count"]:
@@ -1193,22 +1255,60 @@ def collect_work_items(
         item["state"] = state
         item["developer_summary"] = summary_text
 
-    # Sort: NEEDS_ATTENTION first, then READY_FOR_REVIEW, then IN_PROGRESS, then by recency
-    rank = {"NEEDS_ATTENTION": 0, "READY_FOR_REVIEW": 1, "IN_PROGRESS": 2, "IDLE": 3, "MERGED": 4, "LONG_LIVED": 5}
+    # Sort: NEEDS_ATTENTION first, then READY_FOR_REVIEW, IN_PROGRESS, IDLE, TRANSFERRED, MERGED, LONG_LIVED
+    rank = {
+        "NEEDS_ATTENTION": 0,
+        "READY_FOR_REVIEW": 1,
+        "IN_PROGRESS": 2,
+        "IDLE": 3,
+        "TRANSFERRED": 4,
+        "MERGED": 5,
+        "LONG_LIVED": 6,
+    }
     items.sort(key=lambda it: (rank.get(it["state"], 9), it["age_seconds"] or 10**9))
+
+    transferred_count = sum(1 for i in items if i["state"] == "TRANSFERRED")
+    summary = {
+        "transferred": transferred_count,
+        "ready": sum(1 for i in items if i["state"] == "READY_FOR_REVIEW"),
+        "not_ready": sum(1 for i in items if i["state"] == "NEEDS_ATTENTION"),
+        "risky_without_review": sum(
+            1
+            for i in items
+            if i["state"] not in ("TRANSFERRED", "MERGED", "LONG_LIVED")
+            and (i.get("risk") or {}).get("level") == "high"
+            and not any(
+                r.get("qualified", True) and r.get("independent", True)
+                for r in (i.get("reviews") or [])
+            )
+        ),
+        "stale_tests": sum(
+            1
+            for i in items
+            if i["state"] not in ("TRANSFERRED", "MERGED", "LONG_LIVED")
+            and (i.get("test_evidence") or {}).get("level") == "STALE"
+        ),
+    }
+
+    do_hide = cfg.hide_transferred if hide_transferred is None else hide_transferred
+    shown_items = [i for i in items if i["state"] != "TRANSFERRED"] if do_hide else items
+    transferred_hidden = transferred_count if do_hide else 0
 
     return {
         "repo_path": str(resolved),
         "default_branch": default_branch,
         "base_branch": base_branch,
-        "items": items,
+        "items": shown_items,
+        "summary": summary,
         "counts": {
-            "total": len(items),
-            "needs_attention": sum(1 for i in items if i["state"] == "NEEDS_ATTENTION"),
-            "ready_for_review": sum(1 for i in items if i["state"] == "READY_FOR_REVIEW"),
-            "in_progress": sum(1 for i in items if i["state"] == "IN_PROGRESS"),
-            "merged": sum(1 for i in items if i["state"] == "MERGED"),
-            "long_lived": sum(1 for i in items if i["state"] == "LONG_LIVED"),
+            "total": len(shown_items),
+            "needs_attention": sum(1 for i in shown_items if i["state"] == "NEEDS_ATTENTION"),
+            "ready_for_review": sum(1 for i in shown_items if i["state"] == "READY_FOR_REVIEW"),
+            "in_progress": sum(1 for i in shown_items if i["state"] == "IN_PROGRESS"),
+            "transferred": transferred_count,
+            "transferred_hidden": transferred_hidden,
+            "merged": sum(1 for i in shown_items if i["state"] == "MERGED"),
+            "long_lived": sum(1 for i in shown_items if i["state"] == "LONG_LIVED"),
         },
     }
 

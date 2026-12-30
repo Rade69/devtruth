@@ -54,12 +54,19 @@ DEFAULT_DIFF_RULES: list[dict[str, Any]] = [
     },
 ]
 _VALID_DIFF_SEVERITIES = ("info", "warn", "block")
+_VALID_RULE_SEVERITIES = ("warn", "block")
+DEFAULT_READ_ONLY_WORDS = ["pušteno", "pročitano", "ran", "read", "referenced"]
+_KNOWN_COMMIT_RULE_KEYS = {
+    "severity", "max_subject_chars", "forbid_subject_patterns", "forbid_body_patterns",
+    "single_line", "imperative_check", "imperative_exceptions",
+}
 _KNOWN_KEYS = {
     "default_branch", "base_branch", "task_globs", "report_globs", "task_key_pattern", "pr_draft_prefix",
     "test_markers", "rule_files", "rule_sections", "verify_cmd", "require_work_status",
     "risk_files_threshold", "risk_paths", "risk_exclude", "report_ignore_globs",
     "review_chain", "reviewers", "review_independent",
     "review_findings_pattern", "implementer_pattern", "diff_rules", "known_failures",
+    "hide_transferred", "commit_rules", "owned_key_files", "owned_key_severity", "read_only_words",
     "summary_language", "branch_hint_words", "review_words", "test_result_globs", "test_claim_patterns",
     "prove_cmd", "prove_link", "prove_timeout", "prove_overlay_tests",
 }
@@ -110,6 +117,11 @@ class ProjectConfig:
     implementer_pattern: str = DEFAULT_IMPLEMENTER_PATTERN
     diff_rules: list[dict[str, Any]] = field(default_factory=lambda: [dict(r) for r in DEFAULT_DIFF_RULES])
     known_failures: list[str] = field(default_factory=list)
+    hide_transferred: bool = False
+    commit_rules: dict[str, Any] | None = None
+    owned_key_files: list[str] = field(default_factory=list)
+    owned_key_severity: str = "warn"
+    read_only_words: list[str] = field(default_factory=lambda: list(DEFAULT_READ_ONLY_WORDS))
     summary_language: str = "English"
     test_result_globs: list[str] = field(default_factory=list)
     test_claim_patterns: list[str] = field(default_factory=list)
@@ -184,6 +196,29 @@ def load_config(repo: Path) -> ProjectConfig:
             raise ValueError(f"{path}: `risk_exclude` must be a list")
         if not isinstance(cfg.report_ignore_globs, list):
             raise ValueError(f"{path}: `report_ignore_globs` must be a list")
+        if not isinstance(cfg.hide_transferred, bool):
+            raise ValueError(f"{path}: `hide_transferred` must be a boolean")
+        if cfg.commit_rules is not None:
+            if not isinstance(cfg.commit_rules, dict):
+                raise ValueError(f"{path}: `commit_rules` must be an object or null")
+            unknown_cr = sorted(set(cfg.commit_rules) - _KNOWN_COMMIT_RULE_KEYS)
+            if unknown_cr:
+                raise ValueError(f"{path}: unknown commit_rules fields: {', '.join(unknown_cr)}")
+            cr_sev = cfg.commit_rules.get("severity", "warn")
+            if cr_sev not in _VALID_RULE_SEVERITIES:
+                raise ValueError(f"{path}: commit_rules.severity must be one of {_VALID_RULE_SEVERITIES}")
+            for pat_list_key in ("forbid_subject_patterns", "forbid_body_patterns"):
+                raw_pats = cfg.commit_rules.get(pat_list_key) or []
+                if not isinstance(raw_pats, list):
+                    raise ValueError(f"{path}: commit_rules.{pat_list_key} must be a list")
+                for p in raw_pats:
+                    re.compile(p)
+        if not isinstance(cfg.owned_key_files, list):
+            raise ValueError(f"{path}: `owned_key_files` must be a list")
+        if cfg.owned_key_severity not in _VALID_RULE_SEVERITIES:
+            raise ValueError(f"{path}: `owned_key_severity` must be one of {_VALID_RULE_SEVERITIES}")
+        if not isinstance(cfg.read_only_words, list):
+            raise ValueError(f"{path}: `read_only_words` must be a list")
     except re.error as exc:
         raise ValueError(f"{path}: invalid regex ({exc})") from exc
     cfg.source = str(path)

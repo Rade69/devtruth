@@ -23,6 +23,7 @@ _STATE_TEXT = {
     "READY_FOR_REVIEW": "ready for review (by report and Git, not by content)",
     "IN_PROGRESS": "in progress (no report)",
     "IDLE": "idle",
+    "TRANSFERRED": "already transferred by patch-id into the integration branch",
     "MERGED": "already merged into the main branch",
     "LONG_LIVED": "long-lived local branch, not a single agent's task",
 }
