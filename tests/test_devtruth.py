@@ -645,6 +645,301 @@ class DevTruthTests(unittest.TestCase):
             finally:
                 os.environ.pop("DEVTRUTH_PROOF_DIR", None)
 
+    def test_cherry_pick_transfer_patch_partial_likely_and_check_report(self) -> None:
+        from devtruth.cli import _print_report_audit
+        import io
+        import contextlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(json.dumps({"default_branch": "main", "base_branch": "main"}))
+
+            # 1) Clean cherry-pick -> transferred
+            _git(repo, "checkout", "-b", "feat/picked")
+            (repo / "a.txt").write_text("alpha\n")
+            _git(repo, "add", "a.txt")
+            _git(repo, "commit", "-m", "Add alpha feature")
+            picked_sha = _git(repo, "rev-parse", "HEAD")
+
+            # 2) Partial cherry-pick -> partial
+            _git(repo, "checkout", "-b", "feat/partial", "main")
+            (repo / "b1.txt").write_text("one\n")
+            _git(repo, "add", "b1.txt")
+            _git(repo, "commit", "-m", "Add b1 part")
+            b1_sha = _git(repo, "rev-parse", "HEAD")
+            (repo / "b2.txt").write_text("two\n")
+            _git(repo, "add", "b2.txt")
+            _git(repo, "commit", "-m", "Add b2 part")
+
+            # 3) Modified patch with same subject -> likely_transferred
+            _git(repo, "checkout", "-b", "feat/likely", "main")
+            (repo / "c.txt").write_text("original content\n")
+            _git(repo, "add", "c.txt")
+            _git(repo, "commit", "-m", "Add gamma with manual tweak")
+
+            # 4) Pending branch -> pending
+            _git(repo, "checkout", "-b", "feat/pending", "main")
+            (repo / "d.txt").write_text("delta\n")
+            _git(repo, "add", "d.txt")
+            _git(repo, "commit", "-m", "Add delta pending")
+
+            # Apply onto main (advance main first so cherry-pick creates genuinely new commit hashes)
+            _git(repo, "checkout", "main")
+            (repo / "main_advance.txt").write_text("main moved forward\n")
+            _git(repo, "add", "main_advance.txt")
+            _git(repo, "commit", "-m", "advance main before cherry-pick")
+            _git(repo, "cherry-pick", picked_sha)
+            new_picked_sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+            self.assertNotEqual(new_picked_sha, picked_sha[:9])
+            _git(repo, "cherry-pick", b1_sha)
+            (repo / "c.txt").write_text("resolved conflict content\n")
+            _git(repo, "add", "c.txt")
+            _git(repo, "commit", "-m", "Add gamma with manual tweak")
+
+            (repo / "agent_reports").mkdir()
+            for slug, sha in (("picked", picked_sha[:9]), ("partial", b1_sha[:9]), ("likely", "feat/likely"), ("pending", "feat/pending")):
+                (repo / "agent_reports" / f"T-1-{slug}.md").write_text(f"# {slug}\nBranch `feat/{slug}`.\n")
+
+            items = {i["branch"]: i for i in collect_work_items(repo, branches=["feat/picked", "feat/partial", "feat/likely", "feat/pending"])["items"]}
+            self.assertEqual(items["feat/picked"]["transfer"]["state"], "transferred")
+            self.assertEqual(items["feat/picked"]["transfer"]["transferred"], 1)
+            self.assertEqual(items["feat/picked"]["transfer"]["pending"], 0)
+            self.assertEqual(items["feat/picked"]["transfer"]["matched"][0]["as"], new_picked_sha)
+            self.assertEqual(items["feat/picked"]["transfer"]["matched"][0]["match"], "patch")
+            self.assertIn("transferred to `main`", items["feat/picked"]["developer_summary"])
+
+            self.assertEqual(items["feat/partial"]["transfer"]["state"], "partial")
+            self.assertEqual(items["feat/partial"]["transfer"]["transferred"], 1)
+            self.assertEqual(items["feat/partial"]["transfer"]["pending"], 1)
+
+            self.assertEqual(items["feat/likely"]["transfer"]["state"], "likely_transferred")
+            self.assertEqual(items["feat/likely"]["transfer"]["likely"], 1)
+            self.assertEqual(items["feat/likely"]["transfer"]["matched"][0]["match"], "subject")
+
+            self.assertEqual(items["feat/pending"]["transfer"]["state"], "pending")
+            self.assertEqual(items["feat/pending"]["transfer"]["pending"], 1)
+
+            # check-report against main sees cherry-picked commit as OK transferred as <hash>
+            rep = repo / "agent_reports" / "picked-check.md"
+            rep.write_text(f"# Picked\nCommit `{picked_sha[:9]}` changed `a.txt`.\n")
+            audit = audit_report(repo, rep, branch="main")
+            self.assertNotEqual(audit["verdict"], "CLAIM_MISMATCH")
+            self.assertEqual(audit["summary"]["commits_transferred"], 1)
+            self.assertEqual(audit["summary"]["commits_off_head"], 0)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                _print_report_audit(audit)
+            self.assertIn(f"transferred as {new_picked_sha}", buf.getvalue())
+
+    def test_check_report_scopes_to_report_branch_and_flags_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({"branch_hint_words": ["Grana", "Branch"]})
+            )
+
+            _git(repo, "checkout", "-b", "feat/scoped")
+            (repo / "src" / "scoped.py").write_text("x = 1\n")
+            _git(repo, "add", "src/scoped.py")
+            _git(repo, "commit", "-m", "add scoped")
+            scoped_sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+
+            # Switch back to main and dirty unrelated files
+            _git(repo, "checkout", "main")
+            (repo / "BOARD.md").write_text("dirty board\n")
+            (repo / "design").mkdir()
+            (repo / "design" / "notes.md").write_text("dirty design\n")
+
+            rep_hint = repo / "report_hint.md"
+            rep_hint.write_text(
+                f"# Scoped\n- **Grana:** `feat/scoped`\nCommit `{scoped_sha}` changed `src/scoped.py`.\n"
+            )
+            res = audit_report(repo, rep_hint)
+            self.assertEqual(res["branch"], "feat/scoped")
+            self.assertEqual(res["branch_source"], "hint")
+            self.assertTrue(res["scope_reliable"])
+            self.assertEqual(res["verdict"], "VERIFIED")
+            self.assertEqual(res["unreported_changes"], [])
+
+            # No hint, falls back to first valid commit (prefers non-default branch)
+            rep_commit = repo / "report_commit.md"
+            rep_commit.write_text(f"# Scoped\nCommit `{scoped_sha}` changed `src/scoped.py`.\n")
+            res_c = audit_report(repo, rep_commit)
+            self.assertEqual(res_c["branch"], "feat/scoped")
+            self.assertEqual(res_c["branch_source"], "commit")
+            self.assertEqual(res_c["unreported_changes"], [])
+
+            # No hint and no valid commits -> BRANCH_UNKNOWN
+            rep_unknown = repo / "report_unknown.md"
+            rep_unknown.write_text("# Unknown\nNothing here.\n")
+            res_u = audit_report(repo, rep_unknown)
+            self.assertIsNone(res_u["branch"])
+            self.assertEqual(res_u["branch_source"], "unknown")
+            self.assertFalse(res_u["scope_reliable"])
+            self.assertIn("BRANCH_UNKNOWN", res_u["comparison_scope"])
+            self.assertTrue(any("BRANCH_UNKNOWN" in w for w in res_u["warnings"]))
+
+    def test_base_branch_and_suppresses_reflog_branch_noise(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "dev")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Test User")
+            (repo / "base.txt").write_text("base\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "initial dev")
+
+            _git(repo, "checkout", "-b", "radovan-base")
+            for n in range(3):
+                (repo / f"rb{n}.txt").write_text(f"{n}\n")
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", f"radovan base {n}")
+
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({"default_branch": "dev", "base_branch": "radovan-base"})
+            )
+
+            _git(repo, "checkout", "-b", "radovan/my-task", "radovan-base")
+            (repo / "task.txt").write_text("work\n")
+            _git(repo, "add", "task.txt")
+            _git(repo, "commit", "-m", "Add task work")
+
+            brief = collect_work_items(repo, branches=["radovan/my-task"])
+            self.assertEqual(brief["base_branch"], "radovan-base")
+            item = brief["items"][0]
+            self.assertEqual(item["git"]["base_ref"], "radovan-base")
+            self.assertTrue(item["git"]["base_is_branch"])
+            self.assertEqual(item["git"]["commit_count"], 1)
+            self.assertNotIn("not its own work", item["developer_summary"])
+            self.assertNotIn("not its own work", build_evidence(repo, "radovan/my-task"))
+
+            # Even when base_branch is NOT set (default_branch=dev), reflog Created from radovan-base suppresses noise
+            (repo / ".devtruth" / "config.json").write_text(json.dumps({"default_branch": "dev"}))
+            item2 = collect_work_items(repo, branches=["radovan/my-task"])["items"][0]
+            self.assertEqual(item2["git"]["base_ref"], "radovan-base")
+            self.assertTrue(item2["git"]["base_is_branch"])
+            self.assertEqual(item2["git"]["commit_count"], 1)
+            self.assertNotIn("not its own work", item2["developer_summary"])
+
+    def test_independent_reviewer_matching_via_cherry_pick_and_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "docs" / "agent-tasks").mkdir(parents=True)
+            (repo / "agent_reports").mkdir()
+            (repo / ".devtruth").mkdir()
+            (repo / ".devtruth" / "config.json").write_text(
+                json.dumps({
+                    "default_branch": "main",
+                    "review_chain": ["claude", "codex"],
+                    "reviewers": [r"^pi-\d+$", r"^agy-\d+$", r"^claude$", r"^codex$"],
+                    "review_independent": True,
+                })
+            )
+
+            _git(repo, "checkout", "-b", "feat/lib")
+            (repo / "src" / "lib.py").write_text("v1\n")
+            _git(repo, "add", "src/lib.py")
+            _git(repo, "commit", "-m", "Add library core")
+            orig_sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+
+            # Cherry-pick onto main (advance main first so the cherry-picked commit has a new SHA)
+            _git(repo, "checkout", "main")
+            (repo / "other.txt").write_text("main moved\n")
+            _git(repo, "add", "other.txt")
+            _git(repo, "commit", "-m", "advance main")
+            _git(repo, "cherry-pick", orig_sha)
+            picked_sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+            self.assertNotEqual(picked_sha, orig_sha)
+
+            (repo / "docs" / "agent-tasks" / "T-50-lib.md").write_text("# T-50 lib\nBranch `feat/lib`.\n")
+            (repo / "agent_reports" / "T-50-impl.md").write_text(
+                f"---\nagent: pi-1\nreport_type: implementation\nwork_status: completed\ntasks:\n  - T-50\n---\n"
+                f"# T-50\nCommit `{orig_sha}` changed `src/lib.py`.\n"
+            )
+            # Self-review by pi-1 -> must NOT qualify when review_independent=True
+            (repo / "agent_reports" / "T-50-self-review.md").write_text(
+                f"---\nagent: pi-1\nreport_type: review\n---\n# T-50 review\nReviewed `{orig_sha}`.\n"
+            )
+            # Independent review by pi-3 citing ONLY the cherry-picked commit hash + findings
+            (repo / "agent_reports" / "T-50-independent-review.md").write_text(
+                f"---\nagent: pi-3\nreport_type: review\n---\n# Independent review\n"
+                f"Reviewed `{picked_sha}`.\nFindings: 0 KRITIČNO, 5 VAŽNO, 4 SITNO.\n"
+            )
+
+            item = collect_work_items(repo, branches=["feat/lib"])["items"][0]
+            reviews = {r["agent"]: r for r in item["reviews"]}
+            self.assertIn("pi-1", reviews)
+            self.assertFalse(reviews["pi-1"]["independent"])
+            self.assertFalse(reviews["pi-1"]["qualified"])
+
+            self.assertIn("pi-3", reviews)
+            self.assertTrue(reviews["pi-3"]["independent"])
+            self.assertTrue(reviews["pi-3"]["qualified"])
+            self.assertTrue(reviews["pi-3"]["covers_head"])
+            self.assertEqual(reviews["pi-3"]["findings"]["critical"], 0)
+            self.assertEqual(reviews["pi-3"]["findings"]["important"], 5)
+            self.assertEqual(reviews["pi-3"]["findings"]["minor"], 4)
+            self.assertTrue(item["review_chain"]["any_done"])
+            self.assertIn("pi-3", item["review_chain"]["satisfied_by_other"])
+            self.assertIn("reviewed by: pi-3 (0C/5I/4M)", item["developer_summary"])
+
+    def test_implementer_mismatch_is_warning_note_and_does_not_change_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "docs" / "agent-tasks").mkdir(parents=True)
+            (repo / "agent_reports").mkdir()
+            (repo / "docs" / "agent-tasks" / "T-547-search.md").write_text(
+                "# T-547 search\n\nImplementer: agy-2 (t31). Branch `feat/search`.\n"
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "add task")
+
+            _git(repo, "checkout", "-b", "feat/search")
+            (repo / "src" / "search.py").write_text("ok = True\n")
+            _git(repo, "add", "src/search.py")
+            _git(repo, "commit", "-m", "Add search")
+            sha = _git(repo, "rev-parse", "--short=9", "HEAD")
+            _git(repo, "checkout", "main")
+
+            (repo / "agent_reports" / "T-547-report.md").write_text(
+                f"---\nagent: agy-1\nreport_type: implementation\nwork_status: completed\ntasks:\n  - T-547\n---\n"
+                f"# T-547\nCommit `{sha}` changed `src/search.py`.\n"
+            )
+
+            item = collect_work_items(repo, branches=["feat/search"])["items"][0]
+            self.assertEqual(item["state"], "READY_FOR_REVIEW")
+            self.assertIsNotNone(item["implementer_check"])
+            self.assertEqual(item["implementer_check"]["code"], "IMPLEMENTER_MISMATCH")
+            self.assertIn("agy-2", item["implementer_check"]["message"])
+            self.assertIn("agy-1", item["implementer_check"]["message"])
+            self.assertIn("IMPLEMENTER_MISMATCH", item["developer_summary"])
+            self.assertIn("IMPLEMENTER_MISMATCH", build_evidence(repo, "feat/search"))
+
+            # Matching one of multiple agents clears the mismatch
+            (repo / "agent_reports" / "T-547-report.md").write_text(
+                f"---\nagent: agy-1, agy-2\nreport_type: implementation\nwork_status: completed\ntasks:\n  - T-547\n---\n"
+                f"# T-547\nCommit `{sha}` changed `src/search.py`.\n"
+            )
+            item2 = collect_work_items(repo, branches=["feat/search"])["items"][0]
+            self.assertIsNone(item2["implementer_check"])
+
+    def test_config_rejects_invalid_new_regexes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / ".devtruth").mkdir()
+            for payload in (
+                {"reviewers": ["[invalid"]},
+                {"review_findings_pattern": "(unclosed"},
+                {"implementer_pattern": "*bad"},
+            ):
+                (repo / ".devtruth" / "config.json").write_text(json.dumps(payload))
+                with self.assertRaises(ValueError):
+                    load_config(repo)
+
 
 if __name__ == "__main__":
     unittest.main()

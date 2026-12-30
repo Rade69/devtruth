@@ -563,3 +563,263 @@ def list_markdown_reports(repo_path: Path, limit: int = 40) -> list[str]:
                 candidates.append((mtime, str(md.relative_to(repo_path))))
     candidates.sort(key=lambda item: item[0], reverse=True)
     return [rel for _, rel in candidates[:limit]]
+
+
+TRANSFER_SUBJECT_WINDOW = 200
+
+
+def is_branch_ref(repo_path: Path, ref: str | None) -> bool:
+    """True if `ref` resolves to a local or remote-tracking branch name (not a bare SHA)."""
+    if not ref or _OID_RE.match(ref):
+        return False
+    for prefix in ("refs/heads/", "refs/remotes/"):
+        ok, _, _ = run_git(repo_path, ["rev-parse", "--verify", "--quiet", f"{prefix}{ref}"])
+        if ok:
+            return True
+    return False
+
+
+def find_worktree_for_branch(repo_path: Path, branch: str) -> Path | None:
+    """Return the active worktree directory checked out on `branch`, or None."""
+    ok, out, _ = run_git(repo_path, ["worktree", "list", "--porcelain"])
+    if not ok or not out.strip():
+        return None
+    target_ref = f"branch refs/heads/{branch}"
+    for block in out.strip().split("\n\n"):
+        wt_path: Path | None = None
+        wt_branch: str | None = None
+        is_prunable = False
+        for line in block.splitlines():
+            if line.startswith("worktree "):
+                wt_path = Path(line.removeprefix("worktree ").strip())
+            elif line.strip() == target_ref:
+                wt_branch = branch
+            elif line.startswith("prunable"):
+                is_prunable = True
+        if wt_branch == branch and wt_path is not None and not is_prunable and wt_path.exists():
+            return wt_path
+    return None
+
+
+def _compute_patch_ids(repo_path: Path, git_args: list[str], timeout: int = 30) -> dict[str, str]:
+    """Compute {patch_id: commit_sha} using `git <git_args> | git patch-id --stable` (no shell)."""
+    try:
+        log_proc = subprocess.Popen(
+            ["git", *git_args],
+            cwd=str(repo_path),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert log_proc.stdout is not None
+        pid_proc = subprocess.run(
+            ["git", "patch-id", "--stable"],
+            stdin=log_proc.stdout,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        log_proc.stdout.close()
+        log_proc.wait(timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if pid_proc.returncode != 0 or not pid_proc.stdout:
+        return {}
+    mapping: dict[str, str] = {}
+    for line in pid_proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            patch_id, sha = parts[0], parts[1]
+            mapping.setdefault(patch_id, sha)
+    return mapping
+
+
+def _short_id(sha: str | None) -> str | None:
+    if not sha:
+        return None
+    return sha[:9] if len(sha) > 9 else sha
+
+
+class TransferCache:
+    """Per-run cache for patch-id and subject indices on integration branches."""
+
+    def __init__(self, subject_window: int = TRANSFER_SUBJECT_WINDOW) -> None:
+        self.subject_window = subject_window
+        self._patch_maps: dict[tuple[str, str], dict[str, str]] = {}
+        self._subject_maps: dict[tuple[str, str], dict[str, str]] = {}
+        self._commit_pids: dict[tuple[str, str], str | None] = {}
+        self._branch_results: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def patch_map(self, repo_path: Path, ref: str) -> dict[str, str]:
+        key = (str(repo_path.resolve()), ref)
+        if key not in self._patch_maps:
+            self._patch_maps[key] = _compute_patch_ids(
+                repo_path,
+                ["log", f"-n{self.subject_window}", "--no-merges", "-p", ref],
+            )
+        return self._patch_maps[key]
+
+    def subject_map(self, repo_path: Path, ref: str) -> dict[str, str]:
+        key = (str(repo_path.resolve()), ref)
+        if key not in self._subject_maps:
+            ok, out, _ = run_git(
+                repo_path,
+                ["log", f"-n{self.subject_window}", "--no-merges", "--format=%H%x00%s", ref],
+                timeout=15,
+            )
+            mapping: dict[str, str] = {}
+            if ok and out:
+                for line in out.splitlines():
+                    parts = line.split("\x00", 1)
+                    if len(parts) == 2:
+                        sha, subj = parts[0].strip(), parts[1].strip()
+                        if subj:
+                            mapping.setdefault(subj, sha)
+            self._subject_maps[key] = mapping
+        return self._subject_maps[key]
+
+    def commit_patch_ids(self, repo_path: Path, shas: list[str]) -> dict[str, str | None]:
+        repo_key = str(repo_path.resolve())
+        missing = [s for s in shas if (repo_key, s) not in self._commit_pids]
+        if missing:
+            raw = _compute_patch_ids(repo_path, ["show", "--no-merges", "-p", *missing])
+            by_sha = {sha: pid for pid, sha in raw.items()}
+            for s in missing:
+                self._commit_pids[(repo_key, s)] = by_sha.get(s)
+        return {s: self._commit_pids[(repo_key, s)] for s in shas}
+
+
+def branch_transfer_status(
+    repo_path: Path,
+    integration_ref: str | None,
+    branch: str,
+    cache: TransferCache | None = None,
+) -> dict[str, Any]:
+    """Check whether commits on `branch` were cherry-picked into `integration_ref`.
+
+    Uses `git cherry <integration_ref> <branch>` for exact patch equivalence (`-`),
+    and falls back to exact single-line subject match within the recent window for
+    commits that may have had manual conflict resolution (`likely_transferred`).
+    """
+    empty: dict[str, Any] = {
+        "state": "none",
+        "transferred": 0,
+        "likely": 0,
+        "pending": 0,
+        "integration_ref": integration_ref,
+        "matched": [],
+    }
+    if not integration_ref or integration_ref == branch:
+        return empty
+
+    c = cache if cache is not None else TransferCache()
+    cache_key = (str(repo_path.resolve()), integration_ref, branch)
+    if cache_key in c._branch_results:
+        return c._branch_results[cache_key]
+
+    ok, out, _ = run_git(repo_path, ["cherry", integration_ref, branch], timeout=20)
+    if not ok or not out.strip():
+        c._branch_results[cache_key] = empty
+        return empty
+
+    minus_shas: list[str] = []
+    plus_shas: list[str] = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        sign, sha = parts
+        if sign == "-":
+            minus_shas.append(sha)
+        elif sign == "+":
+            plus_shas.append(sha)
+
+    matched: list[dict[str, Any]] = []
+    if minus_shas:
+        pmap = c.patch_map(repo_path, integration_ref)
+        cpids = c.commit_patch_ids(repo_path, minus_shas)
+        for sha in minus_shas:
+            pid = cpids.get(sha)
+            target = pmap.get(pid) if pid else None
+            matched.append({"sha": _short_id(sha), "as": _short_id(target), "match": "patch"})
+
+    likely = 0
+    pending = 0
+    if plus_shas:
+        smap = c.subject_map(repo_path, integration_ref)
+        ok_s, s_out, _ = run_git(
+            repo_path, ["show", "-s", "--format=%H%x00%s", *plus_shas], timeout=15
+        )
+        subj_by_sha: dict[str, str] = {}
+        if ok_s and s_out:
+            for line in s_out.splitlines():
+                parts = line.split("\x00", 1)
+                if len(parts) == 2:
+                    subj_by_sha[parts[0].strip()] = parts[1].strip()
+        for sha in plus_shas:
+            subj = subj_by_sha.get(sha, "")
+            target = smap.get(subj) if subj else None
+            if target:
+                likely += 1
+                matched.append({"sha": _short_id(sha), "as": _short_id(target), "match": "subject"})
+            else:
+                pending += 1
+
+    transferred = len(minus_shas)
+    total = transferred + likely + pending
+    if total == 0:
+        state = "none"
+    elif transferred == total:
+        state = "transferred"
+    elif transferred == 0 and likely > 0 and pending == 0:
+        state = "likely_transferred"
+    elif transferred > 0 or likely > 0:
+        state = "partial"
+    else:
+        state = "pending"
+
+    result: dict[str, Any] = {
+        "state": state,
+        "transferred": transferred,
+        "likely": likely,
+        "pending": pending,
+        "integration_ref": integration_ref,
+        "matched": matched,
+    }
+    c._branch_results[cache_key] = result
+    return result
+
+
+def check_commit_transfer(
+    repo_path: Path,
+    target_ref: str,
+    full_sha: str,
+    subject: str | None = None,
+    cache: TransferCache | None = None,
+) -> dict[str, Any] | None:
+    """Check if a single commit (not an ancestor of `target_ref`) was transferred into `target_ref`.
+
+    Returns `{"match": "patch"|"subject", "as": short_sha|None}` or None.
+    """
+    c = cache if cache is not None else TransferCache()
+    pmap = c.patch_map(repo_path, target_ref)
+    pid = c.commit_patch_ids(repo_path, [full_sha]).get(full_sha)
+    if pid and pid in pmap:
+        return {"match": "patch", "as": _short_id(pmap[pid])}
+
+    # Patch might be older than the cached window: ask git cherry for just this commit
+    ok_p, _, _ = run_git(repo_path, ["rev-parse", "--verify", "--quiet", f"{full_sha}^"])
+    if ok_p:
+        ok_ch, ch_out, _ = run_git(repo_path, ["cherry", target_ref, full_sha, f"{full_sha}^"])
+        if ok_ch and ch_out.strip().startswith("- "):
+            return {"match": "patch", "as": None}
+
+    subj = subject
+    if subj is None:
+        ok_s, s_out, _ = run_git(repo_path, ["show", "-s", "--format=%s", full_sha])
+        subj = s_out.strip() if ok_s else ""
+    if subj:
+        smap = c.subject_map(repo_path, target_ref)
+        if subj in smap:
+            return {"match": "subject", "as": _short_id(smap[subj])}
+    return None

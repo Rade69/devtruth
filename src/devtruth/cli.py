@@ -204,23 +204,43 @@ def _print_report_audit(result: dict[str, Any]) -> int:
     }.get(verdict, "0")
 
     print(_c(f"REPORT: {result['report_path']}", "1"))
+    if result.get("branch"):
+        print(f"Branch: {result['branch']} (from {result.get('branch_source', 'unknown')})")
+    elif result.get("branch_source") == "unknown":
+        print(_c("Branch: BRANCH_UNKNOWN (scope is unreliable)", "33"))
     print(f"Comparison scope: {result['comparison_scope']}")
     print(f"VERDICT: {_c(verdict, v_color)}\n")
+    for w in result.get("warnings") or []:
+        print(_c(f"  [WARN] {w}", "33"))
+    if result.get("warnings"):
+        print()
 
     if result["commits"]:
         print(_c("COMMITS FROM THE REPORT", "1"))
         for c in result["commits"]:
             if not c["exists"]:
                 print(f"  {_c('[FAIL]', '31')} {c['claimed']} — DOES NOT EXIST in this repo")
-            elif not c["on_head"]:
-                print(
-                    f"  {_c('[WARN]', '33')} {c['claimed']} — exists, but is NOT on the current HEAD "
-                    f"({c['subject'] or '—'})"
-                )
-            else:
+            elif c["on_head"]:
                 print(
                     f"  {_c('[OK]  ', '32')} {c['claimed']} — on HEAD "
                     f"({len(c['files'])} files: {c['subject'] or '—'})"
+                )
+            elif c.get("transfer_match") == "patch":
+                target = c.get("transferred_as") or "HEAD"
+                print(
+                    f"  {_c('[OK]  ', '32')} {c['claimed']} — transferred as {target} "
+                    f"({c['subject'] or '—'})"
+                )
+            elif c.get("transfer_match") == "subject":
+                target = c.get("transferred_as") or "HEAD"
+                print(
+                    f"  {_c('[LIKELY]', '33')} {c['claimed']} — likely transferred as {target} "
+                    f"(same subject, patch differs: {c['subject'] or '—'})"
+                )
+            else:
+                print(
+                    f"  {_c('[WARN]', '33')} {c['claimed']} — exists, but is NOT on the current HEAD "
+                    f"({c['subject'] or '—'})"
                 )
         print()
 
@@ -278,8 +298,36 @@ def _print_brief(brief: dict[str, Any]) -> int:
         if rk.get("level") == "high":
             print("  Risk:      " + _c("RISKY", "31") + " - " + "; ".join(rk["reasons"]))
         ch = it.get("review_chain") or {}
+        qrevs = ch.get("qualified_reviews") or []
+        rev_parts: list[str] = []
         if ch.get("steps"):
-            print("  Reviews:   " + "  ".join(("✓ " if st["done"] else "✗ ") + st["reviewer"] for st in ch["steps"]))
+            rev_parts.extend(("✓ " if st["done"] else "✗ ") + st["reviewer"] for st in ch["steps"])
+        for qr in qrevs:
+            lbl = qr.get("agent") or qr["path"]
+            fd = qr.get("findings")
+            if fd and "critical" in fd:
+                lbl += f" ({fd['critical']}C/{fd['important']}I/{fd['minor']}M)"
+            if qr.get("covers_head") is False:
+                lbl += " [stale]"
+            if not any((qr.get("agent") or "").lower() == s["reviewer"].lower() and s["done"] for s in ch.get("steps", [])):
+                rev_parts.append("✓ " + lbl)
+        if rev_parts:
+            print("  Reviews:   " + "  ".join(rev_parts))
+        tr = it.get("transfer") or {}
+        t_state = tr.get("state", "none")
+        if t_state != "none":
+            t_label = {
+                "transferred": "transferred",
+                "likely_transferred": "likely transferred (subject match)",
+                "partial": "partial transfer",
+                "pending": "pending transfer",
+            }.get(t_state, t_state)
+            print(
+                f"  Transfer:  {t_label} → {tr.get('integration_ref') or '—'} "
+                f"(transferred={tr.get('transferred', 0)}, likely={tr.get('likely', 0)}, pending={tr.get('pending', 0)})"
+            )
+        if it.get("implementer_check"):
+            print("  Note:      " + _c(it["implementer_check"]["message"], "33"))
         te = it.get("test_evidence") or {}
         if te.get("sources"):
             s0 = te["sources"][0]
@@ -371,6 +419,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
     p_report.add_argument(
         "--base", default=None, help="Optional base branch/ref for the diff comparison (e.g. main)."
+    )
+    p_report.add_argument(
+        "--branch", default=None, help="Optional branch the report belongs to (overrides auto-detection)."
     )
     p_report.add_argument("--json", action="store_true", help="Print strict JSON.")
 
@@ -518,7 +569,7 @@ def main(argv: list[str] | None = None) -> int:
         return _print_status(payload)
 
     if args.command == "check-report":
-        result = audit_report(repo, Path(args.report), base_ref=args.base)
+        result = audit_report(repo, Path(args.report), base_ref=args.base, branch=args.branch)
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0 if result.get("ok") and result.get("verdict") != "CLAIM_MISMATCH" else 1

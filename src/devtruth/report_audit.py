@@ -13,7 +13,15 @@ import re
 from pathlib import Path
 from typing import Any
 
-from devtruth.git_truth import read_git_state, run_git
+from devtruth.config import ProjectConfig, branch_hint_re, load_config
+from devtruth.git_truth import (
+    TransferCache,
+    check_commit_transfer,
+    detect_default_branch,
+    find_worktree_for_branch,
+    read_git_state,
+    run_git,
+)
 
 _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
@@ -120,14 +128,22 @@ def extract_claimed_paths(text: str, self_rel_path: str | None = None) -> list[s
     return found
 
 
-def _verify_commit(repo_path: Path, sha: str) -> dict[str, Any]:
-    """Check one commit SHA against Git: does it exist, is it on HEAD, and which files does it touch."""
+def _verify_commit(
+    repo_path: Path,
+    sha: str,
+    target_ref: str = "HEAD",
+    cache: TransferCache | None = None,
+) -> dict[str, Any]:
+    """Check one commit SHA against Git: exists, on `target_ref`, transferred, and touched files."""
     ok_type, type_out, _ = run_git(repo_path, ["cat-file", "-t", sha])
     if not ok_type or type_out.strip() != "commit":
         return {
             "claimed": sha,
             "exists": False,
             "on_head": False,
+            "on_branch": False,
+            "transferred_as": None,
+            "transfer_match": None,
             "full_sha": None,
             "subject": None,
             "files": [],
@@ -136,21 +152,112 @@ def _verify_commit(repo_path: Path, sha: str) -> dict[str, Any]:
     ok_full, full_out, _ = run_git(repo_path, ["rev-parse", sha])
     full_sha = full_out.strip() if ok_full else sha
 
-    ok_anc, _, _ = run_git(repo_path, ["merge-base", "--is-ancestor", full_sha, "HEAD"])
+    ok_anc, _, _ = run_git(repo_path, ["merge-base", "--is-ancestor", full_sha, target_ref])
     ok_subj, subj_out, _ = run_git(repo_path, ["show", "-s", "--format=%s", full_sha])
+    subject = subj_out.strip() if ok_subj else None
     ok_files, files_out, _ = run_git(
         repo_path, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", full_sha]
     )
     files = [line.strip() for line in files_out.splitlines() if line.strip()] if ok_files else []
 
+    transferred_as: str | None = None
+    transfer_match: str | None = None
+    if not ok_anc:
+        tr = check_commit_transfer(repo_path, target_ref, full_sha, subject=subject, cache=cache)
+        if tr:
+            transferred_as = tr["as"]
+            transfer_match = tr["match"]
+
     return {
         "claimed": sha,
         "exists": True,
         "on_head": ok_anc,
+        "on_branch": ok_anc,
+        "transferred_as": transferred_as,
+        "transfer_match": transfer_match,
         "full_sha": full_sha,
-        "subject": subj_out.strip() if ok_subj else None,
+        "subject": subject,
         "files": files,
     }
+
+
+def _branch_exists(repo_path: Path, name: str) -> bool:
+    if not name:
+        return False
+    ok, _, _ = run_git(repo_path, ["rev-parse", "--verify", "--quiet", f"refs/heads/{name}"])
+    return ok
+
+
+def _extract_branch_hint(text: str, cfg: ProjectConfig) -> str | None:
+    """Extract a hinted branch name from front matter (`branch:`) or body (`branch_hint_words`)."""
+    if text.startswith("---"):
+        for line in text.splitlines()[1:40]:
+            if line.strip() == "---":
+                break
+            m = re.match(r"^branch:\s*(.+)$", line.strip(), re.IGNORECASE)
+            if m:
+                val = m.group(1).strip().strip("'\"")
+                if val:
+                    return val
+    m = branch_hint_re(cfg.branch_hint_words).search(text[:4000])
+    return m.group(1) if m else None
+
+
+def _pick_preferred_branch(candidates: list[str], exclude: set[str]) -> str | None:
+    if not candidates:
+        return None
+    preferred = [b for b in candidates if b not in exclude]
+    pool = preferred or candidates
+    return sorted(pool)[0]
+
+
+def _resolve_report_branch(
+    repo_path: Path,
+    text: str,
+    claimed_commits: list[str],
+    cfg: ProjectConfig,
+    explicit_branch: str | None,
+    base_candidates: set[str],
+) -> tuple[str | None, str]:
+    """Determine the report's branch: --branch -> report text hint -> first valid commit."""
+    if explicit_branch:
+        if _branch_exists(repo_path, explicit_branch):
+            return explicit_branch, "arg"
+        ok, _, _ = run_git(repo_path, ["rev-parse", "--verify", "--quiet", f"{explicit_branch}^{{commit}}"])
+        if ok:
+            return explicit_branch, "arg"
+
+    hint = _extract_branch_hint(text, cfg)
+    if hint and _branch_exists(repo_path, hint):
+        return hint, "hint"
+
+    # Prefer a local branch whose tip matches the first valid claimed commit, then any containing it.
+    first_valid: str | None = None
+    for sha in claimed_commits:
+        ok_t, t_out, _ = run_git(repo_path, ["cat-file", "-t", sha])
+        if ok_t and t_out.strip() == "commit":
+            ok_f, f_out, _ = run_git(repo_path, ["rev-parse", sha])
+            first_valid = f_out.strip() if ok_f else sha
+            break
+
+    if first_valid:
+        ok_pt, pt_out, _ = run_git(
+            repo_path, ["for-each-ref", f"--points-at={first_valid}", "--format=%(refname:short)", "refs/heads"]
+        )
+        tips = [line.strip() for line in pt_out.splitlines() if line.strip()] if ok_pt else []
+        picked = _pick_preferred_branch(tips, base_candidates)
+        if picked:
+            return picked, "commit"
+
+        ok_ct, ct_out, _ = run_git(
+            repo_path, ["branch", "--contains", first_valid, "--format=%(refname:short)"]
+        )
+        containing = [line.strip() for line in ct_out.splitlines() if line.strip()] if ok_ct else []
+        picked = _pick_preferred_branch(containing, base_candidates)
+        if picked:
+            return picked, "commit"
+
+    return None, "unknown"
 
 
 def _resolve_repo_relative(repo_path: Path, path_str: str) -> str | None:
@@ -160,10 +267,21 @@ def _resolve_repo_relative(repo_path: Path, path_str: str) -> str | None:
     return None
 
 
+def _file_exists_for_branch(repo_path: Path, target_branch: str | None, wt_path: Path | None, path_str: str) -> bool:
+    if wt_path is not None and (wt_path / path_str).exists():
+        return True
+    if target_branch:
+        ok, _, _ = run_git(repo_path, ["cat-file", "-e", f"{target_branch}:{path_str}"])
+        if ok:
+            return True
+    return _resolve_repo_relative(repo_path, path_str) is not None
+
+
 def audit_report(
     repo_path: Path,
     report_path: Path,
     base_ref: str | None = None,
+    branch: str | None = None,
 ) -> dict[str, Any]:
     """Deterministically compare the claims of a Markdown report with the real Git state."""
     repo = repo_path.resolve()
@@ -182,41 +300,101 @@ def audit_report(
     except ValueError:
         self_rel = None
 
+    cfg = load_config(repo)
+    default_branch = cfg.default_branch or detect_default_branch(repo)
+    project_base = cfg.base_branch or default_branch
+    base_candidates = {b for b in (default_branch, project_base) if b}
+
     text = report.read_text(encoding="utf-8", errors="replace")
     claimed_commits = extract_claimed_commits(text, repo)
     claimed_paths = extract_claimed_paths(text, self_rel_path=self_rel)
 
-    commit_results = [_verify_commit(repo, sha) for sha in claimed_commits]
+    target_branch, branch_source = _resolve_report_branch(
+        repo, text, claimed_commits, cfg, branch, base_candidates
+    )
+    target_ref = target_branch or "HEAD"
+    tcache = TransferCache()
+
+    commit_results = [_verify_commit(repo, sha, target_ref=target_ref, cache=tcache) for sha in claimed_commits]
     valid_commits = [c for c in commit_results if c["exists"]]
     missing_commits = [c for c in commit_results if not c["exists"]]
-    off_head_commits = [c for c in valid_commits if not c["on_head"]]
+    transferred_commits = [c for c in valid_commits if not c["on_head"] and c["transfer_match"] == "patch"]
+    likely_transferred_commits = [
+        c for c in valid_commits if not c["on_head"] and c["transfer_match"] == "subject"
+    ]
+    off_head_commits = [
+        c for c in valid_commits if not c["on_head"] and c["transfer_match"] not in ("patch", "subject")
+    ]
 
-    git_state = read_git_state(repo)
-    dirty_set = set(git_state.changed_files) | set(git_state.untracked_files)
-
-    # Determine the real Git scope of changes against which file claims are compared
+    warnings: list[str] = []
+    scope_reliable = target_branch is not None
+    branch_base: str | None = base_ref
+    wt_path: Path | None = None
+    dirty_set: set[str] = set()
     actual_touched: set[str] = set()
     comparison_scope: str
 
-    if base_ref:
-        ok_diff, diff_out, _ = run_git(repo, ["diff", "--name-only", f"{base_ref}...HEAD"])
-        if ok_diff:
-            actual_touched.update(line.strip() for line in diff_out.splitlines() if line.strip())
-        actual_touched.update(dirty_set)
-        comparison_scope = f"diff {base_ref}...HEAD + dirty working tree"
-    elif valid_commits:
-        for commit in valid_commits:
-            actual_touched.update(commit["files"])
-        actual_touched.update(dirty_set)
-        comparison_scope = f"{len(valid_commits)} mentioned commit(s) + dirty working tree"
+    if target_branch is not None:
+        wt_path = find_worktree_for_branch(repo, target_branch)
+        if wt_path is not None:
+            wt_state = read_git_state(wt_path)
+            if wt_state.observation_ok:
+                dirty_set = set(wt_state.changed_files) | set(wt_state.untracked_files)
+
+        if branch_base is None and project_base and target_branch != project_base:
+            from devtruth.work_items import _detect_base
+
+            detected_base, _, _, _ = _detect_base(repo, target_branch, project_base)
+            branch_base = detected_base
+
+        if branch_base and branch_base != target_branch:
+            ok_diff, diff_out, _ = run_git(repo, ["diff", "--name-only", f"{branch_base}...{target_branch}"])
+            if ok_diff:
+                actual_touched.update(line.strip() for line in diff_out.splitlines() if line.strip())
+            actual_touched.update(dirty_set)
+            wt_note = " + branch worktree dirty files" if dirty_set else ""
+            comparison_scope = f"branch `{target_branch}` ({branch_base}...{target_branch}){wt_note}"
+        elif valid_commits:
+            for commit in valid_commits:
+                actual_touched.update(commit["files"])
+            actual_touched.update(dirty_set)
+            wt_note = " + branch worktree dirty files" if dirty_set else ""
+            comparison_scope = f"branch `{target_branch}`: {len(valid_commits)} mentioned commit(s){wt_note}"
+        else:
+            ok_head, head_out, _ = run_git(
+                repo, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", target_branch]
+            )
+            if ok_head:
+                actual_touched.update(line.strip() for line in head_out.splitlines() if line.strip())
+            actual_touched.update(dirty_set)
+            comparison_scope = f"branch `{target_branch}` tip commit (the report named no valid commit)"
     else:
-        ok_head, head_out, _ = run_git(
-            repo, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "HEAD"]
+        warnings.append(
+            "BRANCH_UNKNOWN: could not determine the report's branch; compared against HEAD + working tree (unreliable scope)."
         )
-        if ok_head:
-            actual_touched.update(line.strip() for line in head_out.splitlines() if line.strip())
-        actual_touched.update(dirty_set)
-        comparison_scope = "HEAD commit + dirty working tree (the report named no valid commit)"
+        git_state = read_git_state(repo)
+        dirty_set = set(git_state.changed_files) | set(git_state.untracked_files)
+        if base_ref:
+            ok_diff, diff_out, _ = run_git(repo, ["diff", "--name-only", f"{base_ref}...HEAD"])
+            if ok_diff:
+                actual_touched.update(line.strip() for line in diff_out.splitlines() if line.strip())
+            actual_touched.update(dirty_set)
+            comparison_scope = f"BRANCH_UNKNOWN (unreliable): diff {base_ref}...HEAD + dirty working tree"
+        elif valid_commits:
+            for commit in valid_commits:
+                actual_touched.update(commit["files"])
+            actual_touched.update(dirty_set)
+            comparison_scope = (
+                f"BRANCH_UNKNOWN (unreliable): {len(valid_commits)} mentioned commit(s) + dirty working tree"
+            )
+        else:
+            ok_head, head_out, _ = run_git(
+                repo, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "HEAD"]
+            )
+            if ok_head:
+                actual_touched.update(line.strip() for line in head_out.splitlines() if line.strip())
+            actual_touched.update(dirty_set)
+            comparison_scope = "BRANCH_UNKNOWN (unreliable): HEAD commit + dirty working tree"
 
     # Do not report the report itself as an "unreported change"
     if self_rel:
@@ -227,7 +405,6 @@ def audit_report(
     matched_actual: set[str] = set()
 
     for claimed in claimed_paths:
-        # Exact match or suffix match (npr. `tasks/task_files.py` → `src/.../tasks/task_files.py`)
         exact_hit = claimed in actual_touched
         suffix_hits = [p for p in actual_touched if p.endswith("/" + claimed)] if not exact_hit else []
         if exact_hit:
@@ -239,7 +416,7 @@ def audit_report(
                 {"claimed": claimed, "matched_path": suffix_hits[0], "match": "suffix"}
             )
         else:
-            exists_in_repo = _resolve_repo_relative(repo, claimed) is not None
+            exists_in_repo = _file_exists_for_branch(repo, target_branch, wt_path, claimed)
             files_not_touched.append(
                 {
                     "claimed": claimed,
@@ -256,7 +433,7 @@ def audit_report(
         verdict = "CLAIM_MISMATCH"
     elif any(not item["exists_in_repo"] for item in files_not_touched):
         verdict = "CLAIM_MISMATCH"
-    elif unreported_changes or files_not_touched:
+    elif unreported_changes or files_not_touched or likely_transferred_commits:
         verdict = "VERIFIED_WITH_WARNINGS"
     else:
         verdict = "VERIFIED"
@@ -265,6 +442,11 @@ def audit_report(
         "ok": True,
         "repo_path": str(repo),
         "report_path": self_rel or str(report),
+        "branch": target_branch,
+        "branch_source": branch_source,
+        "base_ref": branch_base,
+        "scope_reliable": scope_reliable,
+        "warnings": warnings,
         "comparison_scope": comparison_scope,
         "verdict": verdict,
         "summary": {
@@ -272,6 +454,8 @@ def audit_report(
             "commits_valid": len(valid_commits),
             "commits_missing": len(missing_commits),
             "commits_off_head": len(off_head_commits),
+            "commits_transferred": len(transferred_commits),
+            "commits_likely_transferred": len(likely_transferred_commits),
             "files_claimed": len(claimed_paths),
             "files_verified": len(files_verified),
             "files_not_touched": len(files_not_touched),

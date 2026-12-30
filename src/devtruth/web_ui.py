@@ -300,8 +300,10 @@ HTML_PAGE = """<!doctype html>
       const vCls = r.verdict === "VERIFIED" ? "ok" : (r.verdict === "VERIFIED_WITH_WARNINGS" ? "warn" : (r.verdict === "CLAIM_MISMATCH" ? "fail" : "neutral"));
       const commitList = (r.commits || []).map(c => {
         if (!c.exists) return `<li>${badge("FAIL", "fail")} <span class="mono">${esc(c.claimed)}</span> — DOES NOT EXIST in the repo</li>`;
-        if (!c.on_head) return `<li>${badge("WARN", "warn")} <span class="mono">${esc(c.claimed)}</span> — not on HEAD (${esc(c.subject || "")})</li>`;
-        return `<li>${badge("OK", "ok")} <span class="mono">${esc(c.claimed)}</span> — on HEAD (${c.files.length} files: ${esc(c.subject || "")})</li>`;
+        if (c.on_head) return `<li>${badge("OK", "ok")} <span class="mono">${esc(c.claimed)}</span> — on HEAD (${c.files.length} files: ${esc(c.subject || "")})</li>`;
+        if (c.transfer_match === "patch") return `<li>${badge("OK", "ok")} <span class="mono">${esc(c.claimed)}</span> — transferred as <span class="mono">${esc(c.transferred_as || "HEAD")}</span> (${esc(c.subject || "")})</li>`;
+        if (c.transfer_match === "subject") return `<li>${badge("LIKELY", "warn")} <span class="mono">${esc(c.claimed)}</span> — likely transferred as <span class="mono">${esc(c.transferred_as || "HEAD")}</span> (same subject, patch differs)</li>`;
+        return `<li>${badge("WARN", "warn")} <span class="mono">${esc(c.claimed)}</span> — not on HEAD (${esc(c.subject || "")})</li>`;
       }).join("");
 
       const verifiedList = (r.files_verified || []).map(f =>
@@ -321,8 +323,10 @@ HTML_PAGE = """<!doctype html>
       box.innerHTML = `
         <div style="margin-bottom:10px;">
           ${badge(r.verdict, vCls)}
+          ${r.branch ? badge("branch: " + r.branch, "neutral") : badge("BRANCH_UNKNOWN", "warn")}
           <span class="muted" style="margin-left:8px;">Scope: ${esc(r.comparison_scope)}</span>
         </div>
+        ${(r.warnings || []).map(w => `<div style="color:var(--yellow);font-size:12px;margin-bottom:6px;">[WARN] ${esc(w)}</div>`).join("")}
         ${commitList ? `<h3>Commits</h3><ul class="clean">${commitList}</ul>` : ""}
         ${verifiedList ? `<h3>Confirmed files (${r.files_verified.length})</h3><ul class="clean">${verifiedList}</ul>` : ""}
         ${notTouchedList ? `<h3>Mentioned but untouched / nonexistent (${r.files_not_touched.length})</h3><ul class="clean">${notTouchedList}</ul>` : ""}
@@ -464,11 +468,22 @@ HTML_PAGE = """<!doctype html>
               ${it.risk.level === "high" ? " · " + badge("RISKY", "fail") + ` <span class="muted">${esc(it.risk.reasons.join("; "))}</span>` : ""}
               ${it.risk.rank_text ? ` <span class="muted">(${esc(it.risk.rank_text)})</span>` : ""}
             </div>` : ""}
-            ${(it.review_chain && it.review_chain.steps.length) ? `<div class="meta-k">Reviews</div><div>
+            ${(it.review_chain && (it.review_chain.steps.length || (it.review_chain.qualified_reviews || []).length)) ? `<div class="meta-k">Reviews</div><div>
               ${badge("implementation" + (it.report && it.report.agent ? ": " + it.report.agent : ""), it.report ? "ok" : "neutral")}
               ${it.review_chain.steps.map(s => " → " + badge(s.reviewer + (s.done ? " ✓" : " ✗"), s.done ? (s.covers_head === false ? "warn" : "ok") : (it.review_chain.required ? "fail" : "neutral"))).join("")}
+              ${(it.review_chain.qualified_reviews || []).filter(qr => !it.review_chain.steps.some(s => s.done && (qr.agent || "").toLowerCase() === s.reviewer.toLowerCase())).map(qr => {
+                const fd = qr.findings && qr.findings.critical != null ? ` (${qr.findings.critical}C/${qr.findings.important}I/${qr.findings.minor}M)` : "";
+                return " → " + badge((qr.agent || qr.path) + " ✓" + fd, qr.covers_head === false ? "warn" : "ok");
+              }).join("")}
               ${it.review_chain.required && it.review_chain.missing.length ? ` <span class="muted">missing: ${esc(it.review_chain.missing.join(", "))}</span>` : ""}
             </div>` : ((it.reviews || []).length ? `<div class="meta-k">Reviews</div><div class="muted">${it.reviews.map(r => esc(r.path)).join(", ")}</div>` : "")}
+            ${(it.transfer && it.transfer.state && it.transfer.state !== "none") ? (() => {
+              const tr = it.transfer;
+              const tMap = {transferred: ["transferred", "ok"], likely_transferred: ["likely transferred", "warn"], partial: ["partial transfer", "warn"], pending: ["pending transfer", "neutral"]};
+              const [tLbl, tCls] = tMap[tr.state] || [tr.state, "neutral"];
+              return `<div class="meta-k">Transfer</div><div>${badge(tLbl, tCls)} <span class="muted">vs <span class="mono">${esc(tr.integration_ref || "—")}</span> (${tr.transferred || 0} transferred, ${tr.likely || 0} likely, ${tr.pending || 0} pending)</span></div>`;
+            })() : ""}
+            ${it.implementer_check ? `<div class="meta-k">Note</div><div>${badge("IMPLEMENTER_MISMATCH", "warn")} <span class="muted">${esc(it.implementer_check.message)}</span></div>` : ""}
 
             <div class="meta-k">Task</div>
             <div class="mono">${it.task_file ? esc(it.task_file) : `<span class="muted">no task file found (see task_globs in .devtruth/config.json)</span>`}</div>
@@ -667,6 +682,7 @@ def make_handler(repo_path: Path) -> type[BaseHTTPRequestHandler]:
                 qs = urllib.parse.parse_qs(parsed.query)
                 rel = (qs.get("path") or [""])[0].strip()
                 base = (qs.get("base") or [""])[0].strip() or None
+                branch = (qs.get("branch") or [""])[0].strip() or None
                 if not rel:
                     self._send_json(
                         {"ok": False, "error": "Missing parameter `path`."},
@@ -680,7 +696,7 @@ def make_handler(repo_path: Path) -> type[BaseHTTPRequestHandler]:
                         status=HTTPStatus.BAD_REQUEST,
                     )
                     return
-                self._send_json(audit_report(resolved_repo, safe, base_ref=base))
+                self._send_json(audit_report(resolved_repo, safe, base_ref=base, branch=branch))
                 return
 
             self._send_json({"ok": False, "error": "Not found"}, status=HTTPStatus.NOT_FOUND)

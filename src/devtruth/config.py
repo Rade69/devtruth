@@ -18,18 +18,35 @@ DEFAULT_KEY_PATTERN = r"\b((?:[A-Z][A-Z0-9]*-)+\d+[A-Z]?)\b"
 DEFAULT_TEST_MARKERS = ["tests/", "test/", ".test.", ".spec.", "Test.php", "_test.py", "test_"]
 # Headings that carry rules (case-insensitive). Add words in your own language via `rule_sections`.
 DEFAULT_RULE_SECTIONS = r"definition of done|\bdone\b|report|verification|rules|forbidden|never"
+DEFAULT_REVIEW_FINDINGS_PATTERN = (
+    r"(?P<critical>\d+)\s*(?:KRITI[ČC]N[OAIE]?|critical)\b[^\n]{0,40}?"
+    r"(?P<important>\d+)\s*(?:VA[ŽZ]N[OAIE]?|important)\b[^\n]{0,40}?"
+    r"(?P<minor>\d+)\s*(?:SITN[OAIE]?|minor)\b"
+)
+DEFAULT_IMPLEMENTER_PATTERN = r"^\s*Implementer:\s*([A-Za-z][\w-]*-\d+)"
 _KNOWN_KEYS = {
-    "default_branch", "task_globs", "report_globs", "task_key_pattern", "pr_draft_prefix",
+    "default_branch", "base_branch", "task_globs", "report_globs", "task_key_pattern", "pr_draft_prefix",
     "test_markers", "rule_files", "rule_sections", "verify_cmd", "require_work_status",
-    "risk_files_threshold", "risk_paths", "review_chain", "summary_language",
+    "risk_files_threshold", "risk_paths", "review_chain", "reviewers", "review_independent",
+    "review_findings_pattern", "implementer_pattern", "summary_language",
     "branch_hint_words", "review_words", "test_result_globs", "test_claim_patterns",
     "prove_cmd", "prove_link", "prove_timeout", "prove_overlay_tests",
 }
 
 
+def branch_hint_re(words: list[str]) -> re.Pattern[str]:
+    """Regex for text like "Branch `feature/x`" or "- **Grana:** `feature/x`"."""
+    alt = "|".join(re.escape(w) for w in words) or "Branch"
+    return re.compile(
+        rf"(?:{alt})\s*\*{{0,2}}\s*:?\s*\*{{0,2}}\s*`([A-Za-z0-9._/-]+)`\*{{0,2}}",
+        re.IGNORECASE,
+    )
+
+
 @dataclass
 class ProjectConfig:
     default_branch: str | None = None
+    base_branch: str | None = None
     task_globs: list[str] = field(default_factory=lambda: ["docs/agent-tasks/*.md"])
     report_globs: list[str] = field(default_factory=lambda: ["agent_reports/**/*.md"])
     task_key_pattern: str = DEFAULT_KEY_PATTERN
@@ -42,6 +59,10 @@ class ProjectConfig:
     risk_files_threshold: int | None = None
     risk_paths: list[str] = field(default_factory=list)
     review_chain: list[str] = field(default_factory=list)
+    reviewers: list[str] = field(default_factory=list)
+    review_independent: bool = True
+    review_findings_pattern: str = DEFAULT_REVIEW_FINDINGS_PATTERN
+    implementer_pattern: str = DEFAULT_IMPLEMENTER_PATTERN
     summary_language: str = "English"
     test_result_globs: list[str] = field(default_factory=list)
     test_claim_patterns: list[str] = field(default_factory=list)
@@ -56,6 +77,10 @@ class ProjectConfig:
     @property
     def key_re(self) -> re.Pattern[str]:
         return re.compile(self.task_key_pattern, re.IGNORECASE)
+
+    @property
+    def effective_base_branch(self) -> str | None:
+        return self.base_branch or self.default_branch
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -87,6 +112,10 @@ def load_config(repo: Path) -> ProjectConfig:
     try:
         re.compile(cfg.task_key_pattern)
         re.compile(cfg.rule_sections)
+        re.compile(cfg.review_findings_pattern)
+        re.compile(cfg.implementer_pattern)
+        for pat in cfg.reviewers:
+            re.compile(pat)
     except re.error as exc:
         raise ValueError(f"{path}: invalid regex ({exc})") from exc
     cfg.source = str(path)

@@ -102,7 +102,7 @@ only as good as the tests: it shows these tests, in this environment, not that t
 | `devtruth` / `devtruth ui` | web page for the project you are in |
 | `devtruth brief` | the same overview in the terminal (`--json` for machine output) |
 | `devtruth status` | state of the repo, worktrees, branches and conflicts |
-| `devtruth check-report <file>` | check one Markdown report against Git |
+| `devtruth check-report <file>` | check one Markdown report against its branch in Git (`--branch`, `--base`; recognizes cherry-picked commits) |
 | `devtruth evidence <branch>` | evidence packet for a branch (plain text: facts + task + report) |
 | `devtruth summarize <branch> --model claude` | summary via the chosen model + mechanical check |
 | `devtruth models` | models that `summarize` can call |
@@ -119,12 +119,17 @@ All commands accept `--repo <path>` (default: the current folder).
 | field | meaning |
 |---|---|
 | `default_branch` | branch that work is integrated into (default: detected from Git) |
+| `base_branch` | integration base branch used for "above base", conflict checks and cherry-pick transfer detection (default: `default_branch`) |
 | `task_globs`, `report_globs` | where the task files and the agents' reports are (`[]` = do not use) |
 | `task_key_pattern` | regex for a task key in a file name/title (e.g. `T-433`, `V1-05A`) |
 | `require_work_status` | require `work_status` in the report front matter |
 | `rule_files`, `rule_sections` | files with project rules (e.g. `AGENTS.md`) and a regex of headings that go into the evidence packet |
 | `risk_files_threshold`, `risk_paths` | file-count threshold and sensitive paths (fnmatch) for the risk flag |
 | `review_chain` | e.g. `["claude", "codex"]`: who must review a risky task (a report of type `review`) |
+| `reviewers` | regex list of qualifying reviewer agent names (e.g. `["^pi-\\d+$", "^agy-\\d+$", "^claude$", "^codex$"]`) |
+| `review_independent` | only count a review if its agent differs from the implementation agent (default: `true`) |
+| `review_findings_pattern` | regex extracting review finding counts (default matches `0 KRITIČNO, 5 VAŽNO, 4 SITNO` and `0 critical, 5 important, 4 minor`) |
+| `implementer_pattern` | regex extracting the expected implementer from a task file (default: `^\s*Implementer:\s*([A-Za-z][\w-]*-\d+)`) |
 | `summary_language` | language the model should write the summary in (default: `English`) |
 | `branch_hint_words` | words that introduce a branch name in task/report text (default: `["Branch"]`) |
 | `review_words` | words in a file name that mark a review report (default: `["review"]`) |
@@ -135,6 +140,17 @@ All commands accept `--repo <path>` (default: the current folder).
 
 For a team that writes in another language, set for example `"summary_language": "German"`, `"branch_hint_words": ["Zweig", "Branch"]`,
 `"review_words": ["review", "pruefung"]` and extend `rule_sections` with headings in that language.
+
+Example for a cherry-pick workflow with independent agent reviews and implementer checks:
+
+```json
+{
+  "default_branch": "dev",
+  "base_branch": "integration",
+  "reviewers": ["^pi-\\d+$", "^agy-\\d+$", "^claude$", "^codex$"],
+  "review_independent": true
+}
+```
 
 `.devtruth/ignore`: one `fnmatch` branch-name pattern per line; matching branches are not shown (e.g. long-lived `local-*`).
 Consider adding `.devtruth/` to your global ignore: `echo ".devtruth/" >> ~/.config/git/ignore`.

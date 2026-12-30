@@ -135,9 +135,18 @@ def build_evidence(
     short = base[:8] if base and len(base) >= 40 else base
     fact(f"Branch `{branch}` has {git["commit_count"]} {"own " if git.get("base_known", True) else ""}commit(s) above `{short}` "
          f"and {git['files_count']} changed files (+{git['insertions']}/-{git['deletions']}).")
-    if not git["base_is_default"]:
+    if (
+        not git["base_is_default"]
+        and not (git.get("base_known", False) and git.get("base_is_branch", False))
+    ):
         fact(f"The branch was created from `{short}`, not from `{git['default_ref']}`; "
              f"{git['ahead_of_default']} commit(s) above `{git['default_ref']}` are not its own work.")
+    transfer = item.get("transfer") or {}
+    if transfer.get("state") in ("transferred", "likely_transferred", "partial", "pending"):
+        fact(
+            f"Transfer status vs `{transfer.get('integration_ref')}`: {transfer['state']} "
+            f"(transferred={transfer.get('transferred', 0)}, likely={transfer.get('likely', 0)}, pending={transfer.get('pending', 0)})."
+        )
     if not git.get("base_known", True) and git["commit_count"] > 50:
         fact(f"The branch base is unknown (no branch-creation entry in the reflog); {git['commit_count']} commit(s) "
              f"measured from `{short}` probably include work that is not its own.")
@@ -180,6 +189,14 @@ def build_evidence(
                  + (" (and the change is marked as risky)." if chain.get("required") else "."))
     if not chain.get("steps") and item.get("reviews"):
         fact("Review reports found: " + ", ".join(f"`{r['path']}`" for r in item["reviews"][:4]) + ".")
+    for qr in chain.get("qualified_reviews") or []:
+        fd = qr.get("findings")
+        ftxt = f"; findings: {fd['text']}" if fd and fd.get("text") else ""
+        cov = {True: "covers HEAD", False: "does NOT cover HEAD (stale)", None: "no commits cited"}.get(qr.get("covers_head"), "")
+        fact(f"Qualified review by `{qr.get('agent') or 'unknown'}` (`{qr['path']}`): {cov}{ftxt}.")
+    impl_check = item.get("implementer_check")
+    if impl_check:
+        fact(impl_check["message"])
 
     te = item.get("test_evidence") or {}
     if te.get("sources"):

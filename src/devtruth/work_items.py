@@ -19,22 +19,27 @@ from pathlib import Path
 from typing import Any
 
 from devtruth.git_truth import (
+    TransferCache,
+    branch_transfer_status,
     detect_default_branch,
+    is_branch_ref,
     list_local_branches,
     list_worktrees,
     run_git,
 )
 from devtruth.herdr import assign_to_worktrees, live_terminals
-from devtruth.config import ProjectConfig, load_config
+from devtruth.config import ProjectConfig, branch_hint_re, load_config
 from devtruth.report_audit import extract_claimed_commits, extract_claimed_paths
 from devtruth.prove import read_proof
 from devtruth.test_evidence import collect_test_evidence, extract_test_claims, judge_test_claims
 from devtruth.verify_stamp import read_verify_stamp
 
+
 def _branch_hint_re(cfg: ProjectConfig) -> re.Pattern[str]:
     """Regex for text like "Branch `feature/x`"; the leading words come from `branch_hint_words`."""
-    words = "|".join(re.escape(w) for w in cfg.branch_hint_words) or "Branch"
-    return re.compile(rf"(?:{words})\s+\*{{0,2}}`([A-Za-z0-9._/-]+)`\*{{0,2}}", re.IGNORECASE)
+    return branch_hint_re(cfg.branch_hint_words)
+
+
 _FM_LINE_RE = re.compile(r"^([a-z_]+):\s*(.+)$", re.IGNORECASE)
 
 
@@ -110,6 +115,7 @@ def _glob_files(repo_path: Path, patterns: list[str]) -> dict[Path, float]:
 def _scan_task_files(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[dict[str, Any]]:
     """Read the newer task files according to `task_globs`."""
     key_re = cfg.key_re
+    impl_re = re.compile(cfg.implementer_pattern, re.MULTILINE | re.IGNORECASE)
     files = [(m, p) for p, m in _glob_files(repo_path, cfg.task_globs).items()]
     if not files:
         return []
@@ -130,6 +136,12 @@ def _scan_task_files(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> li
         branch_hint = fm_branch or (branch_match.group(1) if branch_match else None)
         if not task_key and isinstance(fm.get("task_id"), str):
             task_key = fm["task_id"].upper()
+        impl_match = impl_re.search(text)
+        implementer = (
+            impl_match.group(1).strip()
+            if impl_match and impl_match.groups()
+            else (impl_match.group(0).strip() if impl_match else None)
+        )
         tasks.append(
             {
                 "path": str(p.relative_to(repo_path)),
@@ -137,6 +149,7 @@ def _scan_task_files(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> li
                 "task_key": task_key,
                 "title": h1,
                 "branch_hint": branch_hint,
+                "implementer": implementer,
                 "mtime": mtime,
             }
         )
@@ -153,10 +166,55 @@ def _valid_work_status(value: Any) -> str | None:
     return None
 
 
+def _extract_agents(fm: dict[str, Any]) -> tuple[str | None, list[str]]:
+    """Extract raw `agent` string and normalized list of agent names from front matter."""
+    raw = fm.get("agent")
+    agents: list[str] = []
+    raw_str: str | None = None
+    if isinstance(raw, list):
+        agents.extend(str(a).strip() for a in raw if str(a).strip())
+        raw_str = ", ".join(agents) if agents else None
+    elif isinstance(raw, str) and raw.strip():
+        raw_str = raw.strip()
+        agents.extend(part.strip() for part in raw_str.split(",") if part.strip())
+    extra = fm.get("agents")
+    if isinstance(extra, list):
+        for item in extra:
+            val = str(item).strip()
+            if val and val not in agents:
+                agents.append(val)
+    elif isinstance(extra, str) and extra.strip():
+        for part in extra.split(","):
+            val = part.strip()
+            if val and val not in agents:
+                agents.append(val)
+    if raw_str is None and agents:
+        raw_str = ", ".join(agents)
+    return raw_str, agents
+
+
+def _extract_review_findings(text: str, pattern: re.Pattern[str]) -> dict[str, Any] | None:
+    """Extract structured findings counts (critical/important/minor) from a review report."""
+    m = pattern.search(text)
+    if not m:
+        return None
+    gd = m.groupdict()
+    if all(k in gd and gd[k] is not None and gd[k].isdigit() for k in ("critical", "important", "minor")):
+        return {
+            "critical": int(gd["critical"]),
+            "important": int(gd["important"]),
+            "minor": int(gd["minor"]),
+            "text": m.group(0).strip(),
+        }
+    return {"text": m.group(0).strip()}
+
+
 def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[dict[str, Any]]:
     """Read the newer Markdown reports according to `report_globs` (task files are excluded)."""
     key_re = cfg.key_re
     review_alt = "|".join(re.escape(w) for w in cfg.review_words) or "review"
+    review_word_re = re.compile(rf"(?:^|[-_ ])(?:{review_alt})(?:[-_ .]|$)", re.IGNORECASE)
+    findings_re = re.compile(cfg.review_findings_pattern, re.IGNORECASE)
     task_paths = set(_glob_files(repo_path, cfg.task_globs))
     files = [(m, p) for p, m in _glob_files(repo_path, cfg.report_globs).items() if p not in task_paths]
     if not files:
@@ -173,7 +231,9 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[
         fm = _parse_front_matter_simple(text)
         h1 = _extract_h1(text) or p.stem
         branch_match = _branch_hint_re(cfg).search(text[:3000])
-        branch_hint = branch_match.group(1) if branch_match else None
+        fm_branch = fm.get("branch") if isinstance(fm.get("branch"), str) else None
+        branch_hint = fm_branch or (branch_match.group(1) if branch_match else None)
+        agent_raw, agents = _extract_agents(fm)
 
         task_keys: list[str] = []
         fm_tasks = fm.get("tasks")
@@ -188,6 +248,13 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[
             if k not in task_keys:
                 task_keys.append(k)
 
+        is_review = (
+            (isinstance(fm.get("report_type"), str) and fm["report_type"].strip().lower() == "review")
+            or bool(review_word_re.search(p.stem))
+            or bool(review_word_re.search(h1))
+        )
+        findings = _extract_review_findings(text, findings_re) if is_review else None
+
         reports.append(
             {
                 "path": rel,
@@ -196,12 +263,11 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[
                 "title": h1,
                 "task_keys": task_keys,
                 "branch_hint": branch_hint,
-                "agent": fm.get("agent") if isinstance(fm.get("agent"), str) else None,
+                "agent": agent_raw,
+                "agents": agents,
                 "report_type": fm.get("report_type") if isinstance(fm.get("report_type"), str) else None,
-                "is_review": (
-                    (isinstance(fm.get("report_type"), str) and fm["report_type"].strip().lower() == "review")
-                    or bool(re.search(rf"(?:^|[-_ ])(?:{review_alt})(?:[-_ .]|$)", p.stem, re.IGNORECASE))
-                ),
+                "is_review": is_review,
+                "findings": findings,
                 "model": fm.get("model") if isinstance(fm.get("model"), str) else None,
                 "work_status": _valid_work_status(fm.get("work_status")),
                 "work_status_raw": (
@@ -232,6 +298,7 @@ def _branch_diff_summary(
             "base_ref": base_ref,
             "default_ref": base_ref,
             "base_is_default": True,
+            "base_is_branch": True,
             "ahead_of_default": 0,
             "base_known": True,
             "commit_count": 0,
@@ -241,6 +308,7 @@ def _branch_diff_summary(
         }
 
     base, own_count, ahead_of_default, base_known = _detect_base(repo_path, branch, base_ref)
+    base_is_branch = base_known and is_branch_ref(repo_path, base)
     ok_stat, out_stat, _ = run_git(repo_path, ["diff", "--numstat", f"{base}...{branch}"])
     files: list[str] = []
     insertions = 0
@@ -261,6 +329,7 @@ def _branch_diff_summary(
         "base_ref": base,
         "default_ref": base_ref,
         "base_is_default": base in (base_ref, f"origin/{base_ref}"),
+        "base_is_branch": base_is_branch,
         "ahead_of_default": ahead_of_default,
         "base_known": base_known,
         "commit_count": own_count,
@@ -395,13 +464,24 @@ def _cross_check_report_on_branch(
     }
 
 
-def _review_covers_head(repo_path: Path, branch: str, claimed: list[str]) -> bool | None:
-    """True if the review mentions the latest commit of the branch, False if only older ones, None if none."""
+def _review_covers_head(
+    repo_path: Path,
+    branch: str,
+    claimed: list[str],
+    head_equiv: str | None = None,
+) -> bool | None:
+    """True if the review mentions the latest commit of the branch (or its cherry-pick equivalent)."""
     if not claimed:
         return None
     ok, out, _ = run_git(repo_path, ["rev-parse", branch])
     head = out.strip() if ok else ""
-    return any(head.startswith(c) for c in claimed) if head else None
+    if not head:
+        return None
+    if any(head.startswith(c) for c in claimed):
+        return True
+    if head_equiv and any(head_equiv.startswith(c) or c.startswith(head_equiv) for c in claimed):
+        return True
+    return False
 
 
 def _area_of(path: str) -> str:
@@ -441,10 +521,12 @@ def _assess_risk(item: dict[str, Any], peers: list[int], cfg: ProjectConfig) -> 
 def _assess_review_chain(item: dict[str, Any], cfg: ProjectConfig) -> dict[str, Any]:
     """Review chain for risky tasks: every required reviewer must have a report of type review."""
     reviews = item.get("reviews") or []
+    qualified = [r for r in reviews if r.get("qualified", True)]
+    pool = qualified if cfg.review_independent else reviews
     steps = []
     for name in cfg.review_chain:
         found = next(
-            (r for r in reviews if name.lower() in f"{r.get('agent') or ''} {r['path']}".lower()), None
+            (r for r in pool if name.lower() in f"{r.get('agent') or ''} {r['path']}".lower()), None
         )
         steps.append(
             {
@@ -452,11 +534,33 @@ def _assess_review_chain(item: dict[str, Any], cfg: ProjectConfig) -> dict[str, 
                 "done": found is not None,
                 "path": found["path"] if found else None,
                 "covers_head": found.get("covers_head") if found else None,
+                "findings": found.get("findings") if found else None,
             }
         )
+    chain_lower = {name.lower() for name in cfg.review_chain}
+    satisfied_by_other = [
+        r["agent"] or r["path"]
+        for r in qualified
+        if not any(n in f"{r.get('agent') or ''} {r['path']}".lower() for n in chain_lower)
+    ]
     required = bool(cfg.review_chain) and (item.get("risk") or {}).get("level") == "high"
     missing = [s["reviewer"] for s in steps if not s["done"]]
-    return {"required": required, "steps": steps, "missing": missing if required else []}
+    return {
+        "required": required,
+        "steps": steps,
+        "missing": missing if required else [],
+        "any_done": bool(qualified),
+        "qualified_reviews": [
+            {
+                "agent": r.get("agent"),
+                "path": r["path"],
+                "covers_head": r.get("covers_head"),
+                "findings": r.get("findings"),
+            }
+            for r in qualified
+        ],
+        "satisfied_by_other": satisfied_by_other,
+    }
 
 
 def _short_ref(ref: str | None) -> str:
@@ -482,10 +586,33 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
             f"{git['commit_count']} commit(s) above {_short_ref(git['base_ref'])}, {len(git['files'])} files "
             f"(+{git['insertions']}/-{git['deletions']})"
         )
-    if not git.get("base_is_default", True) and git.get("ahead_of_default", 0) > git["commit_count"]:
+    if (
+        not git.get("base_is_default", True)
+        and not (git.get("base_known", False) and git.get("base_is_branch", False))
+        and git.get("ahead_of_default", 0) > git["commit_count"]
+    ):
         facts.append(
             f"the branch forks from `{_short_ref(git['base_ref'])}`, not from `{git['default_ref']}` "
             f"({git['ahead_of_default']} commit(s) above {git['default_ref']} are not its own work)"
+        )
+    transfer = item.get("transfer") or {}
+    t_state = transfer.get("state", "none")
+    if t_state == "transferred":
+        facts.append(
+            f"transferred to `{transfer.get('integration_ref')}` ({transfer.get('transferred', 0)} commit(s) matched by patch)"
+        )
+    elif t_state == "likely_transferred":
+        facts.append(
+            f"likely transferred to `{transfer.get('integration_ref')}` ({transfer.get('likely', 0)} commit(s) matched by subject only)"
+        )
+    elif t_state == "partial":
+        facts.append(
+            f"partially transferred to `{transfer.get('integration_ref')}` "
+            f"({transfer.get('transferred', 0)} transferred, {transfer.get('likely', 0)} likely, {transfer.get('pending', 0)} pending)"
+        )
+    elif t_state == "pending":
+        facts.append(
+            f"transfer pending to `{transfer.get('integration_ref')}` ({transfer.get('pending', 0)} commit(s))"
         )
     if not git.get("base_known", True) and git["commit_count"] > 50:
         issues.append(
@@ -534,11 +661,27 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
     chain = item.get("review_chain") or {}
     if risk.get("level") == "high":
         facts.append("RISKY change: " + "; ".join(risk["reasons"]))
+    if chain.get("qualified_reviews"):
+        rev_labels = []
+        for qr in chain["qualified_reviews"]:
+            lbl = qr.get("agent") or qr["path"]
+            fd = qr.get("findings")
+            if fd and "critical" in fd:
+                lbl += f" ({fd['critical']}C/{fd['important']}I/{fd['minor']}M)"
+            rev_labels.append(lbl)
+        facts.append("reviewed by: " + ", ".join(rev_labels))
     if chain.get("required") and chain.get("missing"):
         issues.append("risky change without a review: " + ", ".join(chain["missing"]))
-    stale = [s["reviewer"] for s in chain.get("steps", []) if s["done"] and s["covers_head"] is False]
-    if stale:
-        issues.append("the review does not mention the latest commit of the branch: " + ", ".join(stale))
+    stale_names = [
+        r.get("agent") or r["path"]
+        for r in (item.get("reviews") or [])
+        if r.get("qualified", True) and r.get("covers_head") is False
+    ]
+    if stale_names:
+        issues.append("the review does not mention the latest commit of the branch: " + ", ".join(stale_names))
+    impl_check = item.get("implementer_check")
+    if impl_check:
+        facts.append(impl_check["message"].rstrip("."))
 
     te = item.get("test_evidence") or {}
     te_level = te.get("level", "NONE")
@@ -653,12 +796,14 @@ def collect_work_items(
     resolved = repo_path.resolve()
     cfg = load_config(resolved)
     key_re = cfg.key_re
+    reviewer_res = [re.compile(pat) for pat in cfg.reviewers]
     default_branch = cfg.default_branch or detect_default_branch(resolved)
+    base_branch = cfg.base_branch or default_branch
     patterns = load_ignore_patterns(resolved) if ignore is None else ignore
     fetch_limit = None if branches else limit + (10 if patterns else 0)
     only = set(branches) if branches else None
-    wt_info = list_worktrees(resolved, default_branch, limit=fetch_limit, only=only)
-    br_info = list_local_branches(resolved, default_branch, limit=fetch_limit, only=only)
+    wt_info = list_worktrees(resolved, base_branch, limit=fetch_limit, only=only)
+    br_info = list_local_branches(resolved, base_branch, limit=fetch_limit, only=only)
     tasks = _scan_task_files(resolved, cfg, limit=400)
     reports = _scan_reports(resolved, cfg, limit=400)
 
@@ -684,7 +829,7 @@ def collect_work_items(
             for b in br_info["items"]
             if not any(fnmatch.fnmatchcase(b["name"], pat) for pat in patterns)
         ]
-        branch_rows = [b for b in all_rows if not b["is_default"]] or all_rows
+        branch_rows = [b for b in all_rows if not b["is_default"] and b["name"] != default_branch] or all_rows
         branch_rows = branch_rows[:limit]
 
     # Indexing for matching: tasks and reports
@@ -709,12 +854,16 @@ def collect_work_items(
         return None
 
     def _find_reports(
-        branch_name: str, task_key: str | None
+        branch_name: str,
+        task_key: str | None,
+        own_shas: set[str] | None = None,
+        equiv_shas: set[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str | None, list[dict[str, Any]]]:
         slug = _slug(branch_name)
         impl_report: dict[str, Any] | None = None
         pr_draft_path: str | None = None
         review_reports: list[dict[str, Any]] = []
+        commit_pool = (own_shas or set()) | (equiv_shas or set())
         for r in reports:
             matched = False
             if r["branch_hint"] and r["branch_hint"].lower() == branch_name.lower():
@@ -723,6 +872,12 @@ def collect_work_items(
                 matched = True
             elif len(slug) >= 4 and slug in r["name"]:
                 matched = True
+            elif r["is_review"] and commit_pool and r["claimed_commits"]:
+                matched = any(
+                    cand.startswith(c) or c.startswith(cand)
+                    for c in r["claimed_commits"]
+                    for cand in commit_pool
+                )
             if not matched:
                 continue
             if r["is_pr_draft"]:
@@ -749,7 +904,7 @@ def collect_work_items(
             m = key_re.search(branch_name)
             task_key = m.group(1).upper() if m else None
 
-        diff_info = _branch_diff_summary(resolved, branch_name, default_branch)
+        diff_info = _branch_diff_summary(resolved, branch_name, base_branch)
         # Long-lived local branch (unknown base, hundreds of commits): comparing it with one task makes no sense.
         long_lived = (not diff_info["base_known"]) and diff_info["commit_count"] > 300
         if long_lived:
@@ -759,8 +914,12 @@ def collect_work_items(
         if not task_key and impl_report and impl_report["task_keys"]:
             task_key = impl_report["task_keys"][0]
         merged = False
-        if default_branch and branch_name != default_branch and not dirty_files:
-            for target in (default_branch, f"origin/{default_branch}"):
+        if not dirty_files:
+            targets = []
+            for t in (base_branch, f"origin/{base_branch}" if base_branch else None, default_branch, f"origin/{default_branch}" if default_branch else None):
+                if t and t != branch_name and t not in targets:
+                    targets.append(t)
+            for target in targets:
                 ok_m, _, _ = run_git(resolved, ["merge-base", "--is-ancestor", branch_name, target])
                 if ok_m:
                     merged = True
@@ -790,6 +949,22 @@ def collect_work_items(
             or branch_name
         )
 
+        impl_check = None
+        if task and task.get("implementer") and impl_report and impl_report.get("agents"):
+            task_impl = task["implementer"]
+            rep_agents = impl_report["agents"]
+            if not any(a.lower() == task_impl.lower() for a in rep_agents):
+                impl_check = {
+                    "code": "IMPLEMENTER_MISMATCH",
+                    "severity": "warning",
+                    "task_implementer": task_impl,
+                    "report_agents": rep_agents,
+                    "message": (
+                        f"IMPLEMENTER_MISMATCH: task names `{task_impl}`, "
+                        f"report header names `{', '.join(rep_agents)}`."
+                    ),
+                }
+
         item: dict[str, Any] = {
             "task_key": task_key,
             "title": title,
@@ -798,11 +973,14 @@ def collect_work_items(
             "age_seconds": br["age_seconds"],
             "worktree_path": wt["path"] if wt else None,
             "task_file": task["path"] if task else None,
+            "task_implementer": task.get("implementer") if task else None,
+            "implementer_check": impl_check,
             "pr_draft": pr_draft_path,
             "git": {
                 "base_ref": diff_info["base_ref"],
                 "default_ref": diff_info["default_ref"],
                 "base_is_default": diff_info["base_is_default"],
+                "base_is_branch": diff_info["base_is_branch"],
                 "ahead_of_default": diff_info["ahead_of_default"],
                 "base_known": diff_info["base_known"],
                 "commit_count": diff_info["commit_count"],
@@ -817,10 +995,19 @@ def collect_work_items(
                 "merged": merged,
                 "long_lived": long_lived,
             },
+            "transfer": {
+                "state": "none",
+                "transferred": 0,
+                "likely": 0,
+                "pending": 0,
+                "integration_ref": None,
+                "matched": [],
+            },
             "report": (
                 {
                     "path": impl_report["path"],
                     "agent": impl_report["agent"],
+                    "agents": impl_report["agents"],
                     "model": impl_report["model"],
                     "work_status": impl_report["work_status"],
                     "work_status_raw": impl_report["work_status_raw"],
@@ -834,21 +1021,95 @@ def collect_work_items(
             "cross_check": cross,
             "verify": verify,
             "live_agents": agents_by_branch.get(branch_name, []),
-            "reviews": [
-                {
-                    "path": r["path"],
-                    "agent": r["agent"],
-                    "model": r["model"],
-                    "work_status": r["work_status"],
-                    "covers_head": _review_covers_head(resolved, branch_name, r["claimed_commits"]),
-                }
-                for r in review_reports
-            ],
+            "reviews": [],
+            "_raw_reviews": review_reports,
         }
         return item
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         items = list(pool.map(_build_one, branch_rows))
+
+    # Expensive transfer & review matching runs ONLY for branches that have a task or report,
+    # sharing one TransferCache across the whole run.
+    tcache = TransferCache()
+    for item in items:
+        git = item["git"]
+        raw_reviews = item.pop("_raw_reviews", [])
+        if git.get("long_lived") or not (item["task_file"] or item["report"] or raw_reviews):
+            continue
+
+        branch_name = item["branch"]
+        if cfg.base_branch:
+            integration_ref = cfg.base_branch
+        elif git.get("base_known") and git.get("base_is_branch"):
+            integration_ref = git["base_ref"]
+        else:
+            integration_ref = default_branch
+
+        transfer = branch_transfer_status(resolved, integration_ref, branch_name, cache=tcache)
+        item["transfer"] = transfer
+
+        # Collect branch-own commits + cherry-pick equivalents so reviews citing either match cleanly.
+        own_shas: set[str] = set()
+        if git.get("base_ref") and git["base_ref"] != branch_name and git["commit_count"] > 0:
+            ok_rl, rl_out, _ = run_git(
+                resolved, ["rev-list", f"-n100", f"{git['base_ref']}..{branch_name}"]
+            )
+            if ok_rl and rl_out:
+                own_shas = {line.strip() for line in rl_out.splitlines() if line.strip()}
+        equiv_shas = {m["as"] for m in transfer.get("matched") or [] if m.get("as")}
+        if own_shas or equiv_shas:
+            _, _, expanded_reviews = _find_reports(
+                branch_name, item["task_key"], own_shas=own_shas, equiv_shas=equiv_shas
+            )
+            seen_paths = {r["path"] for r in raw_reviews}
+            for er in expanded_reviews:
+                if er["path"] not in seen_paths:
+                    raw_reviews.append(er)
+                    seen_paths.add(er["path"])
+
+        head_equiv: str | None = None
+        ok_hd, hd_out, _ = run_git(resolved, ["rev-parse", branch_name])
+        full_head = hd_out.strip() if ok_hd else ""
+        if full_head:
+            for m in transfer.get("matched") or []:
+                if m.get("match") == "patch" and m.get("sha") and full_head.startswith(m["sha"]):
+                    head_equiv = m.get("as")
+                    break
+
+        impl_agents_lower = {
+            a.lower() for a in ((item.get("report") or {}).get("agents") or [])
+        }
+        enriched_reviews: list[dict[str, Any]] = []
+        for r in raw_reviews:
+            rev_agents = r.get("agents") or []
+            rev_agent_str = (r.get("agent") or "").strip()
+            independent = True
+            if impl_agents_lower and rev_agents:
+                if any(a.lower() in impl_agents_lower for a in rev_agents):
+                    independent = False
+            matches_pattern = (
+                True
+                if not reviewer_res
+                else bool(rev_agent_str and any(pat.search(rev_agent_str) for pat in reviewer_res))
+            )
+            qualified = (not cfg.review_independent or independent) and matches_pattern
+            enriched_reviews.append(
+                {
+                    "path": r["path"],
+                    "agent": r["agent"],
+                    "model": r["model"],
+                    "work_status": r["work_status"],
+                    "covers_head": _review_covers_head(
+                        resolved, branch_name, r["claimed_commits"], head_equiv=head_equiv
+                    ),
+                    "independent": independent,
+                    "matches_reviewer_pattern": matches_pattern,
+                    "qualified": qualified,
+                    "findings": r.get("findings"),
+                }
+            )
+        item["reviews"] = enriched_reviews
 
     # Risk from Git (size of change) and the review chain; relative size is computed among all tasks in the overview.
     peers = [
@@ -895,6 +1156,7 @@ def collect_work_items(
     return {
         "repo_path": str(resolved),
         "default_branch": default_branch,
+        "base_branch": base_branch,
         "items": items,
         "counts": {
             "total": len(items),
