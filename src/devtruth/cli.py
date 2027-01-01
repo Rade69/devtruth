@@ -16,6 +16,7 @@ from devtruth.git_truth import (
     list_recent_commits,
     list_worktrees,
     read_git_state,
+    run_git,
 )
 from devtruth.report_audit import audit_report
 from devtruth.verify_stamp import read_verify_stamp, run_verify_and_stamp
@@ -565,6 +566,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command is None:  # `devtruth` without a command: open the web page for the project you are in
         args = build_parser().parse_args(["ui"])
     repo = Path(args.repo).resolve()
+    if args.command != "models":  # an empty overview of an ordinary folder would read as "all is well"
+        ok, _, _ = run_git(repo, ["rev-parse", "--git-dir"])
+        if not ok:
+            print(f"ERROR: {repo} is not a Git repository (use --repo, or run inside a project).", file=sys.stderr)
+            return 2
 
     if args.command == "brief":
         hide = True if args.hide_transferred else None

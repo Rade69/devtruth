@@ -224,7 +224,9 @@ def read_git_state(repo_path: Path) -> GitState:
 
     state.commit_sha = sha_out.strip() or None
     state.branch = branch_out.strip() or None
-    state.changed_files, state.untracked_files = parse_porcelain_v2(status_out)
+    state.changed_files, untracked = parse_porcelain_v2(status_out)
+    # the tool's own files (config, traces) are not work of the project; a committed one that changes still shows
+    state.untracked_files = [p for p in untracked if not p.startswith(".devtruth/")]
     state.is_dirty = bool(state.changed_files or state.untracked_files)
 
     ok_log, log_out, _ = run_git(resolved, ["log", "-1", "--format=%s%x00%an%x00%ct"])

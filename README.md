@@ -28,6 +28,32 @@ Without installing: `PYTHONPATH=/path/to/devtruth/src python3 -m devtruth`.
 
 Stop the web page with `Ctrl+C`. Another port: `devtruth ui --port 8766`.
 
+## First check in five minutes
+Your agent works on a branch and commits. Ask it to also commit a short report, `agent_reports/login.md`:
+
+```markdown
+# Login form
+
+Branch: `feature/login`. Commit `1a2b3c4`.
+
+Changed `src/login.py` and `tests/test_login.py`.
+```
+
+- Name the branch and the commits that did the work.
+- Give every file with its folder; a file in the project root is written `./README.md`.
+
+Then run, inside the project:
+
+```bash
+devtruth check-report agent_reports/login.md   # does the report match Git?
+devtruth verify --cmd "pytest -q"              # your own test command, with the branch checked out
+devtruth gate feature/login                    # may it be merged? lists what is missing
+```
+
+`READY` needs all of it: a report that matches Git, proof that the tests ran and everything committed.
+It means that no obstacle was found, not that the code is good. `devtruth init --suggest` prints instructions
+you can paste into your agent's rules file.
+
 ## What you see for each branch
 - **The real state from Git:** the branch's own commits above its true base, changed files, conflicts with the main branch
   (trial merge, nothing is written), uncommitted changes.
@@ -194,6 +220,9 @@ devtruth check-report agent_reports/<your-report>.md --exit-code
 ```
 
 With `--exit-code`, exit code is `0` only for `VERIFIED` or `VERIFIED_WITH_WARNINGS` with a resolved branch; otherwise `1` (`CLAIM_MISMATCH`, `BRANCH_UNKNOWN`, `NO_CLAIMS_FOUND`), with a `HOW TO FIX` list showing what to correct.
+
+Untracked files in `.devtruth/` are not counted as uncommitted work. Commit `config.json` if the team should share it
+and see changes to it.
 
 `.devtruth/ignore`: one `fnmatch` branch-name pattern per line; matching branches are not shown (e.g. long-lived `local-*`).
 Consider adding `.devtruth/` to your global ignore: `echo ".devtruth/" >> ~/.config/git/ignore`.

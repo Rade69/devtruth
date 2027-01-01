@@ -259,9 +259,10 @@ def detect_config(repo: Path) -> tuple[dict[str, Any], list[str]]:
     reports = _existing(repo, [
         "agent_reports/**/*.md", "docs/reports/**/*.md", "reports/**/*.md", ".agent/reports/**/*.md",
     ])
-    cfg["report_globs"] = reports[:1]
+    # reports usually come after `init`: an empty list would keep ignoring them
+    cfg["report_globs"] = reports[:1] or ProjectConfig().report_globs
     if not reports:
-        notes.append("no agent reports found; `report_globs` is empty.")
+        notes.append(f"no agent reports found yet; they are expected in `{cfg['report_globs'][0]}`.")
 
     names = [
         re.sub(r"^\d{4}-\d{2}-\d{2}[-_]?", "", p.stem)
