@@ -364,6 +364,9 @@ class FalseVerdictTests(unittest.TestCase):
             (["pkg/two words/test_x.py::test_a"], ["two words/test_x.py", "pkg/two words/test_x.py"], ["pkg/two words/test_x.py"]),
             (["P\\Spec\\FooTest"], ["tests/Feature/FooTest.php"], ["tests/Feature/FooTest.php"]),  # the only FooTest there is
             (["P\\Spec\\FooTest"], ["tests/Feature/FooTest.php", "tests/Unit/FooTest.php"], []),
+            (["tests/b/test_user.py::test_ok"], both[:1], []),  # names another file, although it is the only test_user
+            (["tests.b.test_user"], both[:1], []),
+            (["tests/Unit/FooTest.php"], ["tests/Feature/FooTest.php"], []),
             (["tests/test_other.py::reads test_user"], both[:1], []),  # only mentioned in the name of another test
             (["src/a.test.ts"], ["src/a.test.ts", "src/a.test.tsx"], ["src/a.test.ts"]),
         ):

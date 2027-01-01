@@ -244,8 +244,9 @@ def changed_test_files(files: list[str], markers: list[str]) -> list[str]:
 def _match_strength(file: str, ident: str, unique: bool) -> tuple[bool, int, bool] | None:
     """How closely one identifier of an executed test (`tests/a/FooTest.php`, `tests.a.test_foo`) points to `file`.
 
-    Folders are compared from the file name outwards; a different folder means another file with the same name,
-    unless the project has only one such file (a PHP namespace need not follow the folders).
+    Folders are compared from the file name outwards; a different folder means another file with the same name.
+    The exception is a PHP class name, whose namespace need not follow the folders, when the project has only
+    one such file. A path (with `/` or the file extension) is always taken at its word.
     """
     path = Path(file)
     folders = [p.casefold() for p in re.split(r"[./\\]+", str(path.parent)) if p]
@@ -255,12 +256,12 @@ def _match_strength(file: str, ident: str, unique: bool) -> tuple[bool, int, boo
         if before and before[-1] not in "./\\":
             continue
         named = [p.casefold() for p in re.split(r"[./\\]+", before) if p]
+        has_suffix = re.match(rf"{re.escape(path.suffix)}(?!\w)", ident[m.end():]) is not None
         shared = min(len(named), len(folders))
         if named[len(named) - shared:] != folders[len(folders) - shared:]:
-            if not unique:
+            if not (unique and path.suffix == ".php" and not has_suffix and "/" not in before):
                 continue
             shared = 0
-        has_suffix = re.match(rf"{re.escape(path.suffix)}(?!\w)", ident[m.end():]) is not None
         strength = (has_suffix, shared, len(named) == len(folders))
         best = max(best, strength) if best else strength
     return best
