@@ -52,6 +52,13 @@ def _untransferred_commits(repo: Path, base_ref: str | None, branch: str, transf
     return pending
 
 
+def _line_endings_check(git: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": "i", "name": "line_endings", "status": "warn",
+        "detail": f"{git['eol_only_count']} file(s) in the branch worktree differ only in line endings (not counted)",
+    }
+
+
 def _primary_reason(verdict: str, checks: list[dict[str, Any]]) -> str:
     if verdict == "TRANSFERRED":
         return "transferred"
@@ -61,7 +68,7 @@ def _primary_reason(verdict: str, checks: list[dict[str, Any]]) -> str:
         return "clean"
     order = {"merge": "conflict", "report": "report", "tests": "tests", "review": "review",
              "worktree": "dirty", "diff_rules": "diff_rules", "commit_rules": "commit_rules",
-             "owned_keys": "owned_keys", "transfer": "likely"}
+             "owned_keys": "owned_keys", "transfer": "likely", "line_endings": "line_endings"}
     for wanted_status in ("fail", "warn"):
         for c in checks:
             if c.get("status") == wanted_status:
@@ -94,6 +101,8 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
                 "detail": f"{git['dirty_count']} uncommitted file(s) were NOT transferred "
                           f"({', '.join((git.get('dirty_sample') or [])[:5])})",
             })
+        if git.get("eol_only_count"):
+            checks.append(_line_endings_check(git))
         return {
             "repo_path": str(repo),
             "target": target,
@@ -387,6 +396,10 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
             "detail": f"{len(owned_findings)} owned-key warning(s)",
             "findings": owned_findings[:20],
         })
+
+    # (i) Line-ending-only differences: not work, but a CRLF script can still break, so say it
+    if git.get("eol_only_count"):
+        checks.append(_line_endings_check(git))
 
     if any(c["status"] == "fail" for c in checks):
         verdict = "NOT_READY"

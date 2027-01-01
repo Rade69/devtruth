@@ -109,6 +109,8 @@ def build_review_brief(repo_path: Path, target: str) -> str:
     lines.append(f"Branch:   {branch} @ {item['head_sha']}")
     lines.append(f"Base:     {base_ref or '—'}")
     lines.append(f"Worktree: {item.get('worktree_path') or '—'}  (dirty: {git.get('dirty_count', 0)})")
+    if git.get("eol_only_count"):
+        lines.append(f"Line endings only: {git['eol_only_count']} file(s), not counted as dirty")
     merge_out = (git.get("merge_vs_default") or {}).get("outcome") or "—"
     lines.append(f"Merge:    {merge_out}")
     lines.append(f"Gate:     {gate['verdict']} (exit {gate['exit_code']})")

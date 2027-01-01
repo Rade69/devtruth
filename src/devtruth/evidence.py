@@ -164,6 +164,8 @@ def build_evidence(
     if git["dirty_count"]:
         fact(f"{git['dirty_count']} uncommitted files in the worktree, e.g. "
              + ", ".join(git["dirty_sample"][:3]))
+    if git.get("eol_only_count"):
+        fact(f"{git['eol_only_count']} file(s) in the worktree differ only in line endings (not counted above)")
 
     files = git["files"]
     tests = [f for f in files if _is_test(f, cfg.test_markers)]

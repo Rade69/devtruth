@@ -118,6 +118,34 @@ def parse_porcelain_v2(raw: str) -> tuple[list[str], list[str]]:
     return changed, untracked
 
 
+def _line_ending_only(repo_path: Path, status_raw: str) -> set[str]:
+    """Modified files whose only difference, staged and unstaged, is CRLF vs LF.
+
+    Only plain modifications with an unchanged file mode qualify. If Git cannot tell, nothing is set apart.
+    """
+    candidates: set[str] = set()
+    for entry in status_raw.split("\0"):
+        parts = entry.split(" ", 8)
+        if (len(parts) == 9 and parts[0] == "1" and set(parts[1]) <= {"M", "."}
+                and parts[2].startswith("N") and parts[3] == parts[4] == parts[5]):
+            candidates.add(parts[8])
+    if not candidates:
+        return candidates
+    for scope in ([], ["--cached"]):  # working tree against index, index against HEAD
+        ok, out, _ = run_git(
+            repo_path,
+            ["diff", *scope, "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-cr-at-eol"],
+            exact_names=True,
+        )
+        if not ok:
+            return set()
+        for record in out.split("\0"):
+            fields = record.split("\t", 2)
+            if len(fields) == 3 and fields[:2] != ["0", "0"]:
+                candidates.discard(fields[2])
+    return candidates
+
+
 @dataclass
 class GitState:
     """Deterministic snapshot of the state of one Git working directory."""
@@ -128,6 +156,7 @@ class GitState:
     is_dirty: bool = False
     changed_files: list[str] = field(default_factory=list)
     untracked_files: list[str] = field(default_factory=list)
+    eol_only_files: list[str] = field(default_factory=list)  # differ only in line endings; not in changed_files
     head_subject: str | None = None
     head_author: str | None = None
     head_age_seconds: int | None = None
@@ -161,6 +190,7 @@ class GitState:
             "is_dirty": self.is_dirty,
             "changed_files": self.changed_files,
             "untracked_files": self.untracked_files,
+            "eol_only_files": self.eol_only_files,
             "dirty_count": len(self.changed_files) + len(self.untracked_files),
             "head_subject": self.head_subject,
             "head_author": self.head_author,
@@ -214,7 +244,7 @@ def read_git_state(repo_path: Path) -> GitState:
     ok_sha, sha_out, sha_err = run_git(resolved, ["rev-parse", "HEAD"])
     ok_branch, branch_out, branch_err = run_git(resolved, ["branch", "--show-current"])
     ok_status, status_out, status_err = run_git(
-        resolved, ["status", "--porcelain=v2", "-z", "-uall"]
+        resolved, ["status", "--porcelain=v2", "-z", "-uall"], exact_names=True
     )
 
     if not (ok_sha and ok_branch and ok_status):
@@ -224,7 +254,12 @@ def read_git_state(repo_path: Path) -> GitState:
 
     state.commit_sha = sha_out.strip() or None
     state.branch = branch_out.strip() or None
-    state.changed_files, untracked = parse_porcelain_v2(status_out)
+    changed, untracked = parse_porcelain_v2(status_out)
+    eol_only = _line_ending_only(resolved, status_out)
+    shown = {p: p.encode("utf-8", "surrogateescape").decode("utf-8", "replace") for p in [*changed, *untracked]}
+    state.changed_files = [shown[p] for p in changed if p not in eol_only]
+    state.eol_only_files = [shown[p] for p in changed if p in eol_only]
+    untracked = [shown[p] for p in untracked]
     # the tool's own files (config, traces) are not work of the project; a committed one that changes still shows
     state.untracked_files = [p for p in untracked if not p.startswith(".devtruth/")]
     state.is_dirty = bool(state.changed_files or state.untracked_files)

@@ -223,6 +223,9 @@ devtruth check-report agent_reports/<your-report>.md --exit-code
 
 With `--exit-code`, exit code is `0` only for `VERIFIED` or `VERIFIED_WITH_WARNINGS` with a resolved branch; otherwise `1` (`CLAIM_MISMATCH`, `BRANCH_UNKNOWN`, `NO_CLAIMS_FOUND`), with a `HOW TO FIX` list showing what to correct.
 
+A modified file whose only difference is CRLF vs LF is not counted as uncommitted work; it is reported separately
+(`gate` adds a `line_endings` note).
+
 Untracked files in `.devtruth/` are not counted as uncommitted work. Commit `config.json` if the team should share it
 and see changes to it.
 

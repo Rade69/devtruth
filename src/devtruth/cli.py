@@ -150,6 +150,8 @@ def _print_status(payload: dict[str, Any]) -> int:
             print(f"  {_c(marker, col)} {path}")
         if len(dirty_all) > 25:
             print(_c(f"  ... and {len(dirty_all) - 25} more files (use --json or devtruth ui)", "90"))
+    if state["eol_only_files"]:
+        print(_c(f"\n{len(state['eol_only_files'])} file(s) differ only in line endings (not counted as changes)", "90"))
 
     # Worktrees
     summary = payload["summary"]

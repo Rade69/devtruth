@@ -683,6 +683,8 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
         facts.append(f"no own commits above {_short_ref(git['base_ref'])} (already merged or empty)")
     if git["dirty_count"] > 0:
         issues.append(f"{git['dirty_count']} uncommitted files in the worktree")
+    if git.get("eol_only_count"):
+        facts.append(f"{git['eol_only_count']} file(s) differ only in line endings (not counted as work)")
     if merge_outcome == "CONFLICT":
         cpaths = (git.get("merge_vs_default") or {}).get("conflicted_paths") or []
         issues.append(f"CONFLICT with {git['base_ref'] or 'the main branch'} ({len(cpaths)} file(s))")
@@ -1131,6 +1133,7 @@ def collect_work_items(
                 "files_count": len(diff_info["files"]),
                 "dirty_count": len(dirty_files),
                 "dirty_sample": dirty_files[:10],
+                "eol_only_count": len(wt["state"]["eol_only_files"]) if wt else 0,
                 "last_commit_subject": br["subject"],
                 "merge_vs_default": br.get("merge_vs_default"),
                 "merged": merged,

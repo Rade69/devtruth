@@ -245,6 +245,10 @@ HTML_PAGE = """<!doctype html>
       document.getElementById("dirtyBox").innerHTML = dirtyItems.length
         ? `<ul class="clean">${dirtyItems.join("")}</ul>`
         : `<div class="muted">The working tree is clean: no uncommitted changes.</div>`;
+      if ((st.eol_only_files || []).length) {
+        document.getElementById("dirtyBox").innerHTML +=
+          `<div class="muted">${st.eol_only_files.length} file(s) differ only in line endings (not counted).</div>`;
+      }
 
       // Verify stamp
       const stamp = data.verify.stamp;
