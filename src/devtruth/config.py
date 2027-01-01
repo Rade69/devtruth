@@ -302,7 +302,7 @@ def detect_config(repo: Path) -> tuple[dict[str, Any], list[str]]:
         cfg["prove_link"] = ["vendor", "node_modules"]
         notes.append("`prove_cmd` is a guess (Pest); check it and `prove_link` (dependency folders linked into the clean copies).")
     elif (repo / "pyproject.toml").is_file():
-        cfg["prove_cmd"] = "python3 -m pytest -q --junitxml={junit}"
+        cfg["prove_cmd"] = f"{'python' if os.name == 'nt' else 'python3'} -m pytest -q --junitxml={{junit}}"
         notes.append("`prove_cmd` is a guess (pytest); check it and add `prove_link` if tests need installed dependencies.")
     elif (repo / "package.json").is_file():
         cfg["prove_cmd"] = "npx vitest run --reporter=junit --outputFile={junit}"

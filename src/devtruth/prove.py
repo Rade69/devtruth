@@ -152,20 +152,32 @@ def _link(dest: Path, source_root: Path, names: list[str]) -> tuple[list[str], l
         if src.is_dir() and (src / "composer").is_dir() and (src / "autoload.php").is_file():
             # Composer's autoloader finds the application relative to its own folder, so a symlink would make the
             # copy load the REAL worktree's code. Copy it instead (copy-on-write where the file system allows it).
-            proc = subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(target)], capture_output=True, check=False)
-            if proc.returncode != 0:
-                shutil.copytree(src, target, symlinks=True)
+            try:
+                copied = subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(target)],
+                                        capture_output=True, check=False).returncode == 0
+            except OSError:  # no `cp` on Windows
+                copied = False
+            if not copied:
+                shutil.copytree(src, target, symlinks=True, dirs_exist_ok=True)
         else:
-            target.symlink_to(src.resolve())
+            try:
+                target.symlink_to(src.resolve(), target_is_directory=src.is_dir())
+            except OSError:  # Windows allows links only with special rights
+                if src.is_dir():
+                    shutil.copytree(src, target, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(src, target)
         linked.append(name)
     return linked, missing
 
 
 def _run(cmd: str, cwd: Path, junit: Path, timeout: int) -> dict[str, Any]:
     started = time.monotonic()
-    shell_cmd = cmd.replace("{junit}", shlex.quote(str(junit)))
+    quoted = subprocess.list2cmdline([str(junit)]) if os.name == "nt" else shlex.quote(str(junit))
+    shell_cmd = cmd.replace("{junit}", quoted)
     try:
         proc = subprocess.run(shell_cmd, cwd=str(cwd), shell=True, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
                               timeout=timeout, check=False, stdin=subprocess.DEVNULL)
         code, out, err = proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:

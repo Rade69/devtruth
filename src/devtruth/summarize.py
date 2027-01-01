@@ -103,12 +103,14 @@ def is_installed(model: ModelSpec) -> bool:
 
 def call_model(argv: list[str], package: str, timeout: int = 240) -> str:
     """Run the model as a subprocess: packet on stdin, answer from stdout. The working dir is an empty temporary one."""
-    if shutil.which(argv[0]) is None:
+    program = shutil.which(argv[0])  # the full name: on Windows many of these are `.cmd` files
+    if program is None:
         raise RuntimeError(f"Program `{argv[0]}` is not installed or not in PATH.")
     with tempfile.TemporaryDirectory(prefix="devtruth-model-") as cwd:
         try:
             res = subprocess.run(
-                argv, input=package, capture_output=True, text=True, timeout=timeout, cwd=cwd, check=False
+                [program, *argv[1:]], input=package, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, cwd=cwd, check=False
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"The model did not answer within {timeout}s.") from exc

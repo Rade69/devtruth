@@ -13,10 +13,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests import PYTHON, SUCCEED
 from devtruth.cli import _print_gate_all, main
 from devtruth.diff_rules import scan_diff_rules
 from devtruth.gate import evaluate_gate, evaluate_gate_all
-from devtruth.prove import prove
+from devtruth.prove import _link, prove
 from devtruth.test_evidence import covered_test_files, extract_test_claims
 from devtruth.verify_stamp import run_verify_and_stamp
 from devtruth.work_items import collect_work_items
@@ -42,7 +43,8 @@ class FalseVerdictTests(unittest.TestCase):
         env = dict(os.environ)
         if when is not None:
             env["GIT_COMMITTER_DATE"] = env["GIT_AUTHOR_DATE"] = f"{int(when)} +0000"
-        return subprocess.run(["git", *args], cwd=self.repo, env=env, capture_output=True, text=True, check=True).stdout.strip()
+        return subprocess.run(["git", *args], cwd=self.repo, env=env, capture_output=True, text=True, encoding="utf-8",
+                              check=True).stdout.strip()
 
     def write(self, rel: str, text: str) -> Path:
         path = self.repo / rel
@@ -84,7 +86,7 @@ class FalseVerdictTests(unittest.TestCase):
     # 1. prove -------------------------------------------------------------------------------
 
     def _prove(self, script: str) -> dict:
-        self.start({"run.py": script}, prove_cmd="python3 run.py {junit}")
+        self.start({"run.py": script}, prove_cmd=PYTHON + " run.py {junit}")
         self.write("src/app.py", "v = 2\n")
         self.commit("Change app")
         self.report("All tests pass.")
@@ -249,7 +251,10 @@ class FalseVerdictTests(unittest.TestCase):
             for i in range(12):
                 self.write(f"src/u{i:02}.py", "1\n")
 
-        for change in (edit, edit_with_old_mtime, delete, many_untracked):
+        changes = [edit, edit_with_old_mtime, delete, many_untracked]
+        if os.name == "nt":  # Python cannot see there that the modification time was set back
+            changes.remove(edit_with_old_mtime)
+        for change in changes:
             for committed in (False, True):
                 with self.subTest(change=change.__name__, committed=committed):
                     self.repo = self.tmp / f"{change.__name__}-{committed}"
@@ -322,12 +327,12 @@ class FalseVerdictTests(unittest.TestCase):
         self.write("src/app.py", "v = 2\n")
         self.commit("Change app")
         self.report()
-        run_verify_and_stamp(self.repo, "true")
+        run_verify_and_stamp(self.repo, SUCCEED)
         self.assertEqual(self.check("tests")["status"], "pass")
         self.write("tests/test_new.py", "def test_n(): pass\n")
         self.commit("Add test")
         self.report()
-        run_verify_and_stamp(self.repo, "true")
+        run_verify_and_stamp(self.repo, SUCCEED)
         check = self.check("tests")
         self.assertEqual(check["status"], "warn")
         self.assertIn("tests/test_new.py", check["detail"])
@@ -413,7 +418,9 @@ class FalseVerdictTests(unittest.TestCase):
 
     def test_diff_rules_read_unusual_file_names(self) -> None:
         self.start({"plain.txt": "a\nb\nc\n"})
-        names = ["ž/secret.txt", "two words/secret.txt", 'quo"te/secret.txt']
+        names = ["ž/secret.txt", "two words/secret.txt"]
+        if os.name != "nt":  # Windows does not allow quotes in file names
+            names.append('quo"te/secret.txt')
         for name in names:
             self.write(name, "1\n")
         self.git("mv", "plain.txt", "č-secret.txt")
@@ -479,7 +486,7 @@ class FalseVerdictTests(unittest.TestCase):
         try:
             with open(path, "w") as fh:
                 fh.write("1\n")
-        except OSError:
+        except (OSError, UnicodeError):
             self.skipTest("the file system does not allow such a name")
         self.commit("Add file")
         self.trace()
@@ -488,7 +495,7 @@ class FalseVerdictTests(unittest.TestCase):
         with open(path, "w") as fh:
             fh.write("2\n")
         self.assertEqual(self._level(), "STALE")
-        run_verify_and_stamp(self.repo, "true")
+        run_verify_and_stamp(self.repo, SUCCEED)
         with open(path, "w") as fh:
             fh.write("3\n")
         self.assertNotEqual(self.item()["verify"]["freshness"], "FRESH_PASS")
@@ -516,6 +523,14 @@ class FalseVerdictTests(unittest.TestCase):
         self.report()
         self.trace()
         self.assertIn("no trace shows", self.check("tests")["detail"])
+
+    def test_dependencies_are_copied_where_links_are_not_allowed(self) -> None:
+        self.start({"node_modules/a/index.js": "1\n"})
+        dest = self.tmp / "copy"
+        with mock.patch.object(Path, "symlink_to", side_effect=OSError("not permitted")):
+            self.assertEqual(_link(dest, self.repo, ["node_modules", "none"]), (["node_modules"], ["none"]))
+        self.assertFalse((dest / "node_modules").is_symlink())
+        self.assertTrue((dest / "node_modules/a/index.js").is_file())
 
 
 if __name__ == "__main__":

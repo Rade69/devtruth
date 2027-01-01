@@ -152,7 +152,7 @@ def _scan_task_files(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> li
         )
         tasks.append(
             {
-                "path": str(p.relative_to(repo_path)),
+                "path": p.relative_to(repo_path).as_posix(),
                 "name": p.stem.lower(),
                 "task_key": task_key,
                 "title": h1,
@@ -235,7 +235,7 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        rel = str(p.relative_to(repo_path))
+        rel = p.relative_to(repo_path).as_posix()
         fm = _parse_front_matter_simple(text)
         h1 = _extract_h1(text) or p.stem
         branch_match = _branch_hint_re(cfg).search(text[:3000])

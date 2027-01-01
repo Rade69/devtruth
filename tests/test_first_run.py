@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests import PYTHON
 from devtruth.cli import main
 from devtruth.config import ProjectConfig, load_config
 from devtruth.git_truth import read_git_state
@@ -86,7 +87,7 @@ class FirstRunTests(unittest.TestCase):
                 self.assertIn("VERDICT", _run("check-report", path, "--repo", str(sub))[1])
         # the test command still runs in the folder it was asked for
         (sub / "here.txt").write_text("1\n")
-        code, out = _run("verify", "--cmd", "test -f here.txt", "--repo", str(sub), "--json")
+        code, out = _run("verify", "--cmd", f'{PYTHON} -c "open(\'here.txt\')"', "--repo", str(sub), "--json")
         stamp = json.loads(out)
         self.assertEqual((code, stamp["passed"], stamp["repo_path"]), (0, True, str(repo.resolve())))
 

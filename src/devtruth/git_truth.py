@@ -58,7 +58,7 @@ def git_version() -> tuple[int, int] | None:
     """Return the git version as (major, minor), or None if git is not available."""
     try:
         result = subprocess.run(
-            ["git", "--version"], capture_output=True, text=True, timeout=5, check=False
+            ["git", "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -267,8 +267,8 @@ def _objects_dir(repo: Path) -> str:
         candidate = Path(out.strip())
         if not candidate.is_absolute():
             candidate = repo / candidate
-        return str(candidate.resolve())
-    return str((repo / ".git" / "objects").resolve())
+        return candidate.resolve().as_posix()
+    return (repo / ".git" / "objects").resolve().as_posix()
 
 
 def probe_merge(repo_path: Path, branch_a: str, branch_b: str) -> MergeProbeResult:
@@ -297,7 +297,7 @@ def probe_merge(repo_path: Path, branch_a: str, branch_b: str) -> MergeProbeResu
             alternate = _objects_dir(repo)
             info_dir = Path(object_dir) / "info"
             info_dir.mkdir(parents=True, exist_ok=True)
-            (info_dir / "alternates").write_text(f"{alternate}\n", encoding="utf-8")
+            (info_dir / "alternates").write_text(f"{alternate}\n", encoding="utf-8", newline="\n")
             env = {**os.environ, "GIT_OBJECT_DIRECTORY": object_dir}
             result = subprocess.run(
                 [
@@ -312,6 +312,8 @@ def probe_merge(repo_path: Path, branch_a: str, branch_b: str) -> MergeProbeResu
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=False,
                 env=env,
@@ -571,7 +573,7 @@ def list_markdown_reports(repo_path: Path, limit: int = 40) -> list[str]:
                     mtime = md.stat().st_mtime
                 except OSError:
                     continue
-                candidates.append((mtime, str(md.relative_to(repo_path))))
+                candidates.append((mtime, md.relative_to(repo_path).as_posix()))
     candidates.sort(key=lambda item: item[0], reverse=True)
     return [rel for _, rel in candidates[:limit]]
 
@@ -627,6 +629,8 @@ def _compute_patch_ids(repo_path: Path, git_args: list[str], timeout: int = 30) 
             stdin=log_proc.stdout,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )

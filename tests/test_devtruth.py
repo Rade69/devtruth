@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -13,6 +14,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from tests import PYTHON
 from devtruth.cli import collect_status_payload
 from devtruth.git_truth import parse_porcelain_v2, probe_merge, read_git_state
 from devtruth.report_audit import audit_report, extract_claimed_commits
@@ -35,6 +37,7 @@ def _git(repo: Path, *args: str) -> str:
         cwd=str(repo),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     return res.stdout.strip()
@@ -129,7 +132,7 @@ class DevTruthTests(unittest.TestCase):
             try:
                 self.assertEqual(read_verify_stamp(repo)["freshness"], "UNVERIFIED")
 
-                stamp = run_verify_and_stamp(repo, "python3 -c 'print(123)'")
+                stamp = run_verify_and_stamp(repo, f'{PYTHON} -c "print(123)"')
                 self.assertTrue(stamp["passed"])
                 # The repo stays 100% clean (no untracked files left by the stamp!)
                 self.assertFalse(read_git_state(repo).is_dirty)
@@ -331,7 +334,7 @@ class DevTruthTests(unittest.TestCase):
                 "assert 'FACTS' in p"
             )
             (repo / ".devtruth" / "models.json").write_text(
-                json.dumps({"fake": {"argv": ["python3", "-c", fake], "note": "test"}})
+                json.dumps({"fake": {"argv": [sys.executable, "-c", fake], "note": "test"}})
             )
             result = summarize(repo, "feature/m", "fake")
             self.assertIn("Established", result["summary"])
@@ -386,7 +389,7 @@ class DevTruthTests(unittest.TestCase):
                 "import sys; sys.stdin.read(); "
                 "print('## Established\\n- The branch has a commit [F1]\\n## Agent claims\\n- none\\n## Not confirmed\\n- tests')"
             )
-            (repo / ".devtruth" / "models.json").write_text(json.dumps({"fake": {"argv": ["python3", "-c", fake]}}))
+            (repo / ".devtruth" / "models.json").write_text(json.dumps({"fake": {"argv": [sys.executable, "-c", fake]}}))
             server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(repo))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             base = f"http://127.0.0.1:{server.server_address[1]}"
@@ -452,8 +455,14 @@ class DevTruthTests(unittest.TestCase):
                 {"address": "t4", "agent": "pi", "cwd": "/nowhere/here", "state": "live", "status": "idle", "where": "C / 1"},
                 {"address": "t5", "agent": "pi", "cwd": str(repo), "state": "finished", "where": "D / 1"},
             ]}
-            fake.write_text("#!/bin/sh\n[ \"$1\" = ls ] || { echo NEDOZVOLJENO >&2; exit 9; }\ncat <<'EOF'\n" + json.dumps(payload) + "\nEOF\n")
-            fake.chmod(0o755)
+            script = Path(tmp) / "fake_hc.py"
+            script.write_text(f"import sys\nif sys.argv[1] != 'ls':\n    sys.exit('NEDOZVOLJENO')\nprint({json.dumps(payload)!r})\n")
+            if os.name == "nt":
+                fake = fake.with_suffix(".cmd")
+                fake.write_text(f'@{PYTHON} "{script}" %*\n')
+            else:
+                fake.write_text(f'#!/bin/sh\nexec {PYTHON} "{script}" "$@"\n')
+                fake.chmod(0o755)
             old = os.environ.get("DEVTRUTH_HC")
             os.environ["DEVTRUTH_HC"] = str(fake)
             try:
@@ -621,7 +630,7 @@ class DevTruthTests(unittest.TestCase):
                 (repo / "run_tests.py").write_text(runner)
                 (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n")
                 (repo / ".devtruth").mkdir()
-                (repo / ".devtruth" / "config.json").write_text(json.dumps({"prove_cmd": "python3 run_tests.py {junit}"}))
+                (repo / ".devtruth" / "config.json").write_text(json.dumps({"prove_cmd": PYTHON + " run_tests.py {junit}"}))
                 _git(repo, "add", "-A")
                 _git(repo, "commit", "-m", "Add calc with a bug")
                 _git(repo, "checkout", "-b", "feature/fix")

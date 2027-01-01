@@ -149,7 +149,8 @@ def _find_files(root: Path, pattern: str) -> list[Path]:
 
 
 def _changed_at(path: Path) -> float | None:
-    """When the file last changed on disk. ctime also catches an edit that restores an old modification time."""
+    """When the file last changed on disk. ctime also catches an edit that restores an old modification time
+    (not on Windows, where it is the creation time)."""
     try:
         st = path.lstat()
     except OSError:
@@ -367,7 +368,7 @@ def collect_test_evidence(
         untracked_fails = max(0, info["failed"] - (len(known_list) + len(new_list)))
         sources.append({
             "kind": kind,
-            "path": str(path.relative_to(worktree)),
+            "path": path.relative_to(worktree).as_posix(),
             "age_seconds": max(0, int(now - mtime)),
             "after_last_change": is_fresh,
             "total": info["total"],

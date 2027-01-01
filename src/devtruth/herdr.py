@@ -20,11 +20,13 @@ _PLAIN_SHELLS = {"zsh", "bash", "fish", "sh", "dash", "nu"}
 def live_terminals(timeout: int = 5) -> list[dict[str, Any]]:
     """List of live terminals running agents (plain shells are left out)."""
     cmd = os.environ.get("DEVTRUTH_HC", "hc")
-    if shutil.which(cmd) is None and not Path(cmd).is_file():
+    program = shutil.which(cmd) or (cmd if Path(cmd).is_file() else None)
+    if program is None:
         return []
     try:
         res = subprocess.run(
-            [cmd, "ls", "--json"], capture_output=True, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL
+            [program, "ls", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, check=False, stdin=subprocess.DEVNULL
         )
         data = json.loads(res.stdout)
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
@@ -66,7 +68,7 @@ def assign_to_worktrees(
             continue
         best: tuple[int, str] | None = None
         for branch, root in resolved.items():
-            if cwd == root or cwd.startswith(root.rstrip("/") + "/"):
+            if Path(cwd).is_relative_to(root):
                 if best is None or len(root) > best[0]:
                     best = (len(root), branch)
         if best:

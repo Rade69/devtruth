@@ -368,7 +368,7 @@ def audit_report(
         }
 
     try:
-        self_rel = str(report.relative_to(repo))
+        self_rel = report.relative_to(repo).as_posix()
     except ValueError:
         self_rel = None
 
