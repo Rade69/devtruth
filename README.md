@@ -229,5 +229,7 @@ MIT, see `LICENSE`.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -t .      # or: PYTHONPATH=src python3 -m unittest tests.test_devtruth
+PYTHONPATH=src python3 -m unittest discover -s tests -t .
 ```
+
+GitHub runs the same command on every push to `main` and on every pull request (`.github/workflows/tests.yml`).

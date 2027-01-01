@@ -46,6 +46,7 @@ def _init_repo(tmp: Path) -> Path:
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "Test User")
+    (repo / ".git" / "info" / "exclude").write_text(".devtruth/\n", encoding="utf-8")
     (repo / "src").mkdir()
     (repo / "src" / "app.py").write_text("print('v1')\n", encoding="utf-8")
     (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
