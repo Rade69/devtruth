@@ -442,7 +442,10 @@ def _cross_check_report_on_branch(
             }
         )
 
-    actual_set = set(branch_files) | commit_touched | set(dirty_files)
+    # What the branch itself changed, as `check-report` sees it. A listed commit that is already on the base adds
+    # nothing; only a branch with no difference left (merged) is compared with the listed commits.
+    own = {_RENAME_BRACES_RE.sub(r"\1", f).replace("//", "/").rsplit(" => ", 1)[-1] for f in branch_files}
+    actual_set = (own or commit_touched) | set(dirty_files)
     actual_set.discard(report["path"])
     if task_file:
         actual_set.discard(task_file)
