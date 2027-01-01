@@ -253,7 +253,7 @@ The tool holds no API keys. A model runs as a local program that is fed the evid
 ## Known limitations
 - Reports are recognised heuristically (a regex for commits and for paths with `/`). A full report with paths works best.
 - The branch base is read from the reflog (`branch: Created from X`); without it the tool says so and the commit count may include work that is not the branch's own.
-- Tested on Linux (Python 3.14, Git 2.56). Windows and macOS are untested.
+- The tests run on Linux and macOS (Python 3.12 to 3.14, recent Git). Windows is untested, and so is Herdr on macOS.
 
 ## License
 
