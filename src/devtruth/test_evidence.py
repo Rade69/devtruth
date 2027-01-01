@@ -168,13 +168,28 @@ def _removed_at(root: Path, rel: str) -> float:
         return float("inf")
 
 
+def _listed_files(worktree: Path, *what: str) -> list[str] | None:
+    ok, out, _ = run_git(worktree, ["ls-files", "-z", *what])
+    return [rel for rel in out.split("\0") if rel] if ok else None
+
+
+def _submodules(worktree: Path) -> list[Path]:
+    """Checked out submodules, nested ones included. Git lists them as one entry, so their files need a separate look."""
+    found = []
+    for line in _listed_files(worktree, "--stage") or []:
+        meta, _, rel = line.partition("\t")
+        if meta.startswith("160000 ") and (worktree / rel / ".git").exists():
+            found += [worktree / rel, *_submodules(worktree / rel)]
+    return found
+
+
 def _last_change_time(worktree: Path, traces: set[Path]) -> float:
     """Last change of any tracked or untracked (not ignored) file, from the disk and not from commit dates."""
-    ok, out, _ = run_git(worktree, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-    if not ok:
+    files = _listed_files(worktree, "--cached", "--others", "--exclude-standard")
+    if files is None:
         return float("inf")  # unknown must not look fresh
     latest = 0.0
-    for rel in filter(None, out.split("\0")):
+    for rel in files:
         path = worktree / rel
         if path in traces:
             continue
@@ -183,35 +198,89 @@ def _last_change_time(worktree: Path, traces: set[Path]) -> float:
     return latest
 
 
-def _deleted_after(worktree: Path, written: float) -> bool:
-    """True if a commit made after `written` removed a file that was still there when the trace was written.
+def _head_when(worktree: Path, written: float) -> str | None:
+    """The commit HEAD was at when the trace was written, from the reflog. None if the reflog cannot tell.
 
-    The reflog counts whole seconds, so it looks one second further back; the folder time decides the rest.
+    The reflog counts whole seconds, so this looks one second further back. An entry older than the one before it
+    has a made-up date and is treated as newer than the trace.
     """
-    ok, out, _ = run_git(worktree, ["log", "-1", "--format=%ct", "HEAD"])
-    ok_d, deleted, _ = run_git(
-        worktree, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", f"HEAD@{{{int(written) - 1}}}", "HEAD"])
-    if not ok_d:  # no reflog: only the commit date is left
-        return not ok or float(out.strip() or "inf") > written
-    return any(not (worktree / rel).exists() and _removed_at(worktree, rel) > written
-               for rel in filter(None, deleted.split("\0")))
+    ok, out, _ = run_git(worktree, ["reflog", "show", "--date=unix", "--format=%H %gd", "HEAD"])
+    entries = re.findall(r"^([0-9a-f]+) HEAD@\{(\d+)\}$", out, re.MULTILINE) if ok else []
+    if not entries or int(entries[-1][1]) > written:
+        return None
+    sha, newest = entries[-1][0], int(entries[-1][1])
+    for entry_sha, when in reversed(entries):
+        if int(when) < newest or int(when) > written - 1:
+            break
+        sha, newest = entry_sha, int(when)
+    return sha
+
+
+def _deleted_after(worktree: Path, written: float) -> bool:
+    """True if a commit made after `written` removed a file that was still there when the trace was written."""
+    then = _head_when(worktree, written)
+    if then is None:  # only the commit date is left; the same second counts as later
+        ok, out, _ = run_git(worktree, ["log", "-1", "--format=%ct", "HEAD"])
+        return not ok or int(out.strip() or 0) >= int(written)
+    ok, deleted, _ = run_git(worktree, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", then, "HEAD"])
+    return not ok or any(not (worktree / rel).exists() and _removed_at(worktree, rel) > written
+                         for rel in deleted.split("\0") if rel)
 
 
 _RENAME_BRACES_RE = re.compile(r"\{[^{}]* => ([^{}]*)\}")
 _TEST_FILE_RE = re.compile(r"^(?:test_.+|.+[_.-](?:test|spec)|.+(?:Test|Tests|Spec))\.[A-Za-z]+$")
 
 
+_JS_TESTS_RE = re.compile(r"(?:^|/)__tests__/(?:.+/)?[^/]+(?<!\.d)\.[cm]?[jt]sx?$")
+
+
 def changed_test_files(files: list[str], markers: list[str]) -> list[str]:
     """Changed files matching `test_markers` that a runner would list as tests (not helpers or fixtures). Resolves `a/{old => new}/b`."""
     resolved = [_RENAME_BRACES_RE.sub(r"\1", f).replace("//", "/").rsplit(" => ", 1)[-1] for f in files]
-    return [f for f in resolved if any(m in f for m in markers) and _TEST_FILE_RE.match(Path(f).name)]
+    return [f for f in resolved
+            if any(m in f for m in markers) and (_TEST_FILE_RE.match(Path(f).name) or _JS_TESTS_RE.search(f))]
 
 
-def covered_test_files(test_files: list[str], executed: list[str]) -> list[str]:
-    """Those of `test_files` that appear among the names of executed tests."""
-    haystack = " ".join(executed)
-    return [f for f in test_files
-            if f in haystack or re.search(rf"(?<!\w){re.escape(Path(f).stem)}(?!\w)", haystack)]
+def _match_strength(file: str, name: str) -> tuple[bool, int, bool] | None:
+    """How closely the name of an executed test (`tests/a/FooTest.php::it`, `tests.a.test_foo`) points to `file`.
+
+    Folders are compared from the file name outwards; a different folder means another file with the same name.
+    """
+    path = Path(file)
+    folders = [p.casefold() for p in re.split(r"[./\\]+", str(path.parent)) if p]
+    best = None
+    for m in re.finditer(rf"(?<!\w){re.escape(path.stem)}(?!\w)", name):
+        before = re.search(r"[^\s:]*$", name[:m.start()])[0]
+        if before and before[-1] not in "./\\":
+            continue
+        named = [p.casefold() for p in re.split(r"[./\\]+", before) if p]
+        shared = min(len(named), len(folders))
+        if named[len(named) - shared:] != folders[len(folders) - shared:]:
+            continue
+        after = name[m.end():]
+        has_suffix = re.match(rf"{re.escape(path.suffix)}(?!\w)", after) is not None
+        strength = (has_suffix, shared, len(named) == len(folders))
+        best = max(best, strength) if best else strength
+    return best
+
+
+def covered_test_files(test_files: list[str], executed: list[str], all_tests: list[str]) -> list[str]:
+    """Those of `test_files` that the names of executed tests point to.
+
+    `all_tests` are the test files of the project: a name that fits several of them equally well covers none.
+    """
+    covered = []
+    for file in test_files:
+        if " " in file and any(file in entry for entry in executed):  # such a path does not survive the split below
+            covered.append(file)
+            continue
+        rivals = [f for f in all_tests if f != file and Path(f).stem == Path(file).stem]
+        for name in (part for entry in executed for part in entry.split()):
+            own = _match_strength(file, name)
+            if own and all((_match_strength(r, name) or (False, -1, False)) < own for r in rivals):
+                covered.append(file)
+                break
+    return covered
 
 
 def _case_is_known(case: dict[str, str], patterns: list[str]) -> bool:
@@ -246,6 +315,7 @@ def collect_test_evidence(
     """Look for traces of executed tests in the branch's worktree and judge their freshness."""
     if worktree is None or not worktree.is_dir():
         return {
+            "changed_tests_missing": changed_test_files(changed_files, test_markers),
             "level": "NONE",
             "reason": "The branch has no worktree, so no test traces can be read.",
             "sources": [],
@@ -257,8 +327,10 @@ def collect_test_evidence(
     known_pats = known_failures or []
     sources_spec = list(_DEFAULT_SOURCES) + [("junit", g) for g in (extra_globs or [])]
     found = [(kind, path) for kind, pattern in sources_spec for path in _find_files(worktree, pattern)]
-    last_change = _last_change_time(worktree, {path for _, path in found}) if found else 0.0
     changed_tests = [f for f in changed_test_files(changed_files, test_markers) if (worktree / f).exists()]
+    roots = [worktree, *_submodules(worktree)] if found else []
+    last_change = max((_last_change_time(root, {path for _, path in found}) for root in roots), default=0.0)
+    all_tests = changed_test_files(_listed_files(worktree) or [], test_markers) if found and changed_tests else []
     covered_fresh: set[str] = set()
     now = time.time()
     seen: set[Path] = set()
@@ -271,8 +343,8 @@ def collect_test_evidence(
         if info is None:
             continue
         mtime = path.stat().st_mtime
-        is_fresh = mtime >= last_change and not _deleted_after(worktree, mtime)
-        covered = covered_test_files(changed_tests, info["names"])
+        is_fresh = mtime >= last_change and not any(_deleted_after(root, mtime) for root in roots)
+        covered = covered_test_files(changed_tests, info["names"], all_tests)
         if is_fresh:
             covered_fresh.update(covered)
         known_list: list[str] = []
@@ -305,6 +377,7 @@ def collect_test_evidence(
         return {
             "level": "NONE",
             "sources": [],
+            "changed_tests_missing": changed_tests,
             "reason": "No trace of an executed test run was found (JUnit XML, Vitest, PHPUnit/Pest or pytest cache).",
             "known_failed": 0,
             "new_failed": 0,
@@ -375,7 +448,8 @@ _COUNT_RE = re.compile(r"\b(\d+)\s+(?:tests?\s+)?pass(?:ed|ing)\b", re.IGNORECAS
 _FAIL_COUNT_RE = re.compile(r"\b(\d+)\s+(?:tests?\s+)?fail(?:ed|ing|ures?)\b", re.IGNORECASE)
 # "no failures" confirms a claim, so it must not be read as a negation of it.
 _NO_PROBLEMS_RE = re.compile(
-    r"\bno\s+(?:\w+\s+)?(?:fail(?:ures?|ed|ing)|errors?|regressions?|warnings?|issues?|problems?|skip(?:s|ped))\b",
+    r"\bno\s+(?:\w+\s+)?(?:fail(?:ures?|ed|ing)|errors?|regressions?|warnings?|issues?|problems?|skip(?:s|ped))\b"
+    r"(?!\s+tests?\s+(?:\w+\s+)?(?:pass|green))",  # "no failing tests pass" really is a negation
     re.IGNORECASE)
 
 

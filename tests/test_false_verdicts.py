@@ -14,9 +14,11 @@ from pathlib import Path
 from unittest import mock
 
 from devtruth.cli import _print_gate_all, main
+from devtruth.diff_rules import scan_diff_rules
 from devtruth.gate import evaluate_gate, evaluate_gate_all
 from devtruth.prove import prove
-from devtruth.test_evidence import extract_test_claims
+from devtruth.test_evidence import covered_test_files, extract_test_claims
+from devtruth.verify_stamp import run_verify_and_stamp
 from devtruth.work_items import collect_work_items
 
 BRANCH = "feature/thing"
@@ -306,6 +308,157 @@ class FalseVerdictTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             _print_gate_all(evaluate_gate_all(self.repo))
         self.assertNotIn("most recent of", out.getvalue())
+
+    # Findings of the independent review -----------------------------------------------------
+
+    def _rules(self) -> list[tuple[str, str]]:
+        rules = [{"id": "line", "pattern": "DANGER", "severity": "block", "message": "m"},
+                 {"id": "path", "pattern": r"(^|/)secret\.txt$", "target": "path", "severity": "block", "message": "m"},
+                 {"id": "in-b", "pattern": "RISK", "paths": ["b/*"], "severity": "block", "message": "m"}]
+        return [(f["id"], f["file"]) for f in scan_diff_rules(self.repo, "main", BRANCH, rules)]
+
+    def test_verify_stamp_does_not_prove_that_a_changed_test_ran(self) -> None:
+        self.start()
+        self.write("src/app.py", "v = 2\n")
+        self.commit("Change app")
+        self.report()
+        run_verify_and_stamp(self.repo, "true")
+        self.assertEqual(self.check("tests")["status"], "pass")
+        self.write("tests/test_new.py", "def test_n(): pass\n")
+        self.commit("Add test")
+        self.report()
+        run_verify_and_stamp(self.repo, "true")
+        check = self.check("tests")
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("tests/test_new.py", check["detail"])
+
+    def test_review_is_not_independent_when_the_implementer_is_unknown(self) -> None:
+        for required, status in ((True, "fail"), (False, "pass")):
+            with self.subTest(review_independent=required):
+                self.repo = self.tmp / f"impl-{required}"
+                self.repo.mkdir()
+                self.start(risk_paths=["src/*"], review_independent=required)
+                self.write("src/app.py", "v = 2\n")
+                self.commit("Change app")
+                self.report()
+                report = self.repo / "agent_reports/thing.md"
+                report.write_text(report.read_text().replace("agent: pi-1\n", ""))
+                sha = self.git("rev-parse", "--short=9", "HEAD")
+                self.write("agent_reports/thing-review.md",
+                           f"---\nagent: pi-1\nreport_type: review\n---\n# thing review\nBranch `{BRANCH}`. Commit `{sha}`.\n")
+                check = self.check("review")
+                self.assertEqual(check["status"], status)
+                self.assertNotIn("independent review present", check["detail"])
+
+    def test_tests_with_the_same_name_are_told_apart_by_folder(self) -> None:
+        both = ["tests/a/test_user.py", "tests/b/test_user.py"]
+        for executed, files, expected in (
+            (["tests.a.test_user.Case"], both, both[:1]),
+            (["/tmp/work/tests/b/test_user.py"], both, both[1:]),
+            (["test_user"], both, []),  # could be either of them
+            (["test_user"], both[:1], both[:1]),
+            (["Tests\\\\Feature\\\\FooTest"], ["tests/Feature/FooTest.php", "tests/Unit/FooTest.php"], ["tests/Feature/FooTest.php"]),
+            (["tests/FooTest.php::it works"], ["tests/FooTest.php", "pkg/tests/FooTest.php"], ["tests/FooTest.php"]),
+            (["com.example.FooTest"], ["src/test/java/com/example/FooTest.java"], ["src/test/java/com/example/FooTest.java"]),
+            (["two words/test_x.py Case"], ["two words/test_x.py"], ["two words/test_x.py"]),
+            (["src/a.test.ts"], ["src/a.test.ts", "src/a.test.tsx"], ["src/a.test.ts"]),
+        ):
+            with self.subTest(executed=executed):
+                self.assertEqual(covered_test_files(files, executed, files), expected)
+
+    def test_unchanged_test_of_the_same_name_does_not_cover_the_changed_one(self) -> None:
+        self.start({"tests/a/test_user.py": "1\n", "tests/b/test_user.py": "1\n"})
+        self.write("tests/b/test_user.py", "2\n")
+        self.commit("Change test")
+        self.report()
+        self.trace(PASSED.replace("tests.test_other", "tests.a.test_user"))
+        self.assertEqual(self.check("tests")["status"], "warn")
+        self.trace(PASSED.replace("tests.test_other", "tests.b.test_user"))
+        self.assertEqual(self.check("tests")["status"], "pass")
+
+    def test_js_tests_folder_is_recognised(self) -> None:
+        self.start()
+        self.write("src/__tests__/foo.js", "1\n")
+        self.write("src/__tests__/data.json", "{}\n")
+        self.commit("Add js test")
+        self.report()
+        self.trace()
+        self.assertEqual(self.item()["test_evidence"]["changed_tests_missing"], ["src/__tests__/foo.js"])
+
+    def test_personal_git_settings_do_not_change_the_diff_rules(self) -> None:
+        self.start({"old.py": "DANGER\n" + "x\n" * 40})
+        self.git("mv", "old.py", "new.py")
+        self.write("b/risk.py", "RISK\n")
+        self.commit("Move and add")
+        expected = [("in-b", "b/risk.py")]
+        self.assertEqual(self._rules(), expected)
+        marker = self.tmp / "ran"
+        script = self.tmp / "ext.sh"
+        script.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        script.chmod(0o755)
+        for key, value in (("diff.external", str(script)), ("diff.renames", "false"), ("diff.noprefix", "true"),
+                           ("diff.mnemonicPrefix", "true"), ("color.ui", "always")):
+            with self.subTest(setting=key):
+                self.git("config", key, value)
+                self.assertEqual(self._rules(), expected)
+                self.git("config", "--unset", key)
+        self.assertFalse(marker.exists())
+
+    def test_diff_rules_read_unusual_file_names(self) -> None:
+        self.start({"plain.txt": "a\nb\nc\n"})
+        names = ["ž/secret.txt", "two words/secret.txt", 'quo"te/secret.txt']
+        for name in names:
+            self.write(name, "1\n")
+        self.git("mv", "plain.txt", "č-secret.txt")
+        (self.repo / "đ").mkdir()
+        self.git("mv", "č-secret.txt", "đ/secret.txt")
+        self.commit("Add files")
+        self.report()
+        self.assertEqual(sorted(f for _, f in self._rules()), sorted([*names, "đ/secret.txt"]))
+        self.assertIn("ž/secret.txt", self.item()["git"]["files"])
+
+    def test_no_failing_tests_pass_is_not_a_claim(self) -> None:
+        for text, expected in (("no failing tests pass", False), ("No failed tests are green", False),
+                               ("All tests pass, no failing tests", True), ("All tests pass, no failed tests left", True)):
+            with self.subTest(text=text):
+                self.assertEqual(extract_test_claims(text)["claims_pass"], expected)
+
+    def test_deleted_file_is_noticed_without_a_usable_reflog(self) -> None:
+        for case in ("expired", "old commit date"):
+            with self.subTest(case=case):
+                self.repo = self.tmp / case.replace(" ", "-")
+                self.repo.mkdir()
+                self.start({"src/gone.py": "1\n"})
+                self.write("src/app.py", "v = 2\n")
+                self.commit("Change app")
+                self.trace()
+                self.assertEqual(self._level(), "FRESH_PASS")
+                time.sleep(0.02)
+                self.git("rm", "-q", "src/gone.py")
+                self.git("commit", "-m", "Remove", when=978307200 if case == "old commit date" else None)
+                if case == "expired":
+                    self.git("reflog", "expire", "--expire=now", "--all")
+                self.assertEqual(self._level(), "STALE")
+
+    def test_change_inside_a_submodule_makes_the_trace_stale(self) -> None:
+        main_repo = self.repo
+        self.repo = self.tmp / "lib"
+        self.repo.mkdir()
+        self.start({"lib.py": "1\n", "gone.py": "1\n"})
+        self.repo = main_repo
+        self.start()
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.tmp / "lib"), "vendorlib")
+        self.commit("Add library")
+        self.trace()
+        self.assertEqual(self._level(), "FRESH_PASS")
+        time.sleep(0.02)
+        self.write("vendorlib/lib.py", "2\n")
+        self.assertEqual(self._level(), "STALE")
+        self.trace()
+        self.assertEqual(self._level(), "FRESH_PASS")
+        time.sleep(0.02)
+        (self.repo / "vendorlib/gone.py").unlink()
+        self.assertEqual(self._level(), "STALE")
 
 
 if __name__ == "__main__":

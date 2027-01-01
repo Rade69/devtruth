@@ -1167,9 +1167,9 @@ def collect_work_items(
             rev_agents = r.get("agents") or []
             rev_agent_str = (r.get("agent") or "").strip()
             independent: bool | None = True
-            if not rev_agents:
-                independent = None  # nobody signed the review, so it cannot be told apart from a self-review
-            elif impl_agents_lower:
+            if not rev_agents or not impl_agents_lower:
+                independent = None  # one of the two is not named, so this may be a self-review
+            else:
                 if any(a.lower() in impl_agents_lower for a in rev_agents):
                     independent = False
             matches_pattern = (

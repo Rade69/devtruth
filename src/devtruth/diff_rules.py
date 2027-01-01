@@ -16,6 +16,18 @@ from devtruth.git_truth import run_git
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
+_ESCAPES = {"a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r"}
+
+
+def _file_name(raw: str) -> str:
+    """Undo what Git does to unusual names: quotes with C escapes, and a tab after a name with spaces."""
+    raw = raw.rstrip("\t")
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        return raw
+    return re.sub(r"\\([0-7]{3}|.)",
+                  lambda m: chr(int(m[1], 8)) if len(m[1]) == 3 else _ESCAPES.get(m[1], m[1]), raw[1:-1])
+
+
 def summarize_diff_findings(findings: list[dict[str, Any]]) -> dict[str, int]:
     counts = {"block": 0, "warn": 0, "info": 0}
     for f in findings:
@@ -79,10 +91,10 @@ def scan_diff_text(diff_text: str, rules: list[dict[str, Any]]) -> list[dict[str
             is_new_file = True
             continue
         if raw_line.startswith("rename to ") and current_file is None:
-            _check_path(raw_line.removeprefix("rename to ").strip())  # a pure rename has no `+++` line
+            _check_path(_file_name(raw_line.removeprefix("rename to ")))  # a pure rename has no `+++` line
             continue
         if raw_line.startswith("+++ "):
-            target = raw_line[4:].strip()
+            target = _file_name(raw_line[4:])
             if target == "/dev/null":
                 current_file = None
             else:
@@ -128,7 +140,9 @@ def scan_diff_rules(
         return []
     ok, diff_out, _ = run_git(
         repo_path,
-        ["diff", "--unified=0", "--no-color", "--diff-filter=ACMRT", f"{base_ref}...{branch}"],
+        # Every option is explicit, so personal Git settings cannot hide a hit or run an external program.
+        ["diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--no-relative",
+         "--src-prefix=a/", "--dst-prefix=b/", "--diff-filter=ACMRT", f"{base_ref}...{branch}"],
         timeout=20,
     )
     if not ok or not diff_out:

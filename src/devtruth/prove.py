@@ -238,7 +238,9 @@ def prove(repo_path: Path, branch: str, cmd: str | None = None, timeout: int | N
             run["skipped"] = sum(1 for s in cases[label].values() if s == "skip")
             results[label] = run
     results["head"]["changed_tests_covered"] = covered_test_files(
-        changed_test_files(item["git"]["files"], cfg.test_markers), [cid for cid, s in cases["head"].items() if s != "skip"])
+        changed_test_files(item["git"]["files"], cfg.test_markers),
+        [cid for cid, s in cases["head"].items() if s != "skip"],
+        changed_test_files(run_git(repo, ["ls-tree", "-r", "-z", "--name-only", head])[1].split("\0"), cfg.test_markers))
     if not cases["head"]:
         notes.append("The head run produced no JUnit results; the comparison is empty. Check `prove_cmd` and its output tail.")
     diff = compare_cases(cases["base"], cases["head"])

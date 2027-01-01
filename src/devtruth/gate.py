@@ -209,9 +209,12 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
                 "detail": "fresh trace with 0 failures",
             })
     elif vf == "FRESH_PASS":
+        not_run = te.get("changed_tests_missing") or []
         checks.append({
-            "id": "a", "name": "tests", "status": "pass",
-            "detail": "local verify stamp is FRESH_PASS",
+            "id": "a", "name": "tests", "status": "warn" if not_run else "pass",
+            "detail": "local verify stamp is FRESH_PASS" + (
+                f", but no trace shows that {len(not_run)} test file(s) changed by the branch ran "
+                f"({', '.join(not_run[:5])})" if not_run else ""),
         })
     elif te_level == "STALE":
         checks.append({
@@ -278,7 +281,7 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
             checks.append({
                 "id": "c", "name": "review", "status": "fail",
                 "detail": f"RISKY change without an independent review ({'; '.join(risk.get('reasons') or [])})"
-                          + (f"; not counted, no author named: {', '.join(unsigned[:3])}" if unsigned else ""),
+                          + (f"; not counted, the reviewer or the implementer is not named: {', '.join(unsigned[:3])}" if unsigned else ""),
             })
         elif all(r.get("covers_head") is False for r in indep):
             names = ", ".join(dict.fromkeys(r.get("agent") or r["path"] for r in indep))
@@ -290,7 +293,8 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
             names = ", ".join(dict.fromkeys(r.get("agent") or r["path"] for r in indep))
             checks.append({
                 "id": "c", "name": "review", "status": "pass",
-                "detail": f"independent review present: {names}",
+                "detail": (f"independent review present: {names}" if any(r.get("independent", True) for r in indep)
+                           else f"review present: {names} (independence unknown, `review_independent` is off)"),
             })
     else:
         checks.append({

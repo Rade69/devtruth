@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_KEY_PATTERN = r"\b((?:[A-Z][A-Z0-9]*-)+\d+[A-Z]?)\b"
-DEFAULT_TEST_MARKERS = ["tests/", "test/", ".test.", ".spec.", "Test.php", "_test.py", "test_"]
+DEFAULT_TEST_MARKERS = ["tests/", "test/", "__tests__/", ".test.", ".spec.", "Test.php", "_test.py", "test_"]
 # Headings that carry rules (case-insensitive). Add words in your own language via `rule_sections`.
 DEFAULT_RULE_SECTIONS = r"definition of done|\bdone\b|report|verification|rules|forbidden|never"
 DEFAULT_REVIEW_FINDINGS_PATTERN = (

@@ -53,7 +53,9 @@ branch changed.
 
 - `FRESH`: no file in the worktree changed after the trace was written. Committing the code you just tested keeps it fresh.
 - `STALE`: the code changed after the tests ran, so the result says nothing about the current code.
-- A trace in which every test was skipped counts as no trace. `gate` also warns when a test file changed by the branch did not run.
+- A trace in which every test was skipped counts as no trace. `gate` also warns when a test file changed by the branch did not run, even if a `verify` stamp passes.
+- Files that Git ignores are not watched. If the tests depend on one (a local `.env`, generated code), changing it does not make the trace stale.
+- Switching to another branch and back, `git stash` or `chmod` can make a trace `STALE` although the code is the same again. The trace does not record which content was tested, so the tool asks for a new run instead of guessing.
 - No trace is not a failure. It only means the tool cannot tell.
 
 Honest limit: a file's modification time can be faked, and a partial run overwrites a full one. This is evidence that a runner wrote
@@ -137,7 +139,7 @@ All commands accept `--repo <path>` (default: the current folder).
 | `read_only_words` | words marking a file mention in a report as read-only / command reference (default: `["pušteno", "pročitano", "ran", "read", "referenced"]`) |
 | `review_chain` | e.g. `["claude", "codex"]`: who must review a risky task (a report of type `review`) |
 | `reviewers` | regex list of qualifying reviewer agent names (e.g. `["^pi-\\d+$", "^agy-\\d+$", "^claude$", "^codex$"]`) |
-| `review_independent` | only count a review if it names its agent and that agent differs from the implementation agent (default: `true`) |
+| `review_independent` | only count a review if both the reviewer and the implementer are named and they differ (default: `true`) |
 | `review_findings_pattern` | regex extracting review finding counts (default matches `0 KRITIČNO, 5 VAŽNO, 4 SITNO` and `0 critical, 5 important, 4 minor`) |
 | `implementer_pattern` | regex extracting the expected implementer from a task file (default: `^\s*Implementer:\s*([A-Za-z][\w-]*-\d+)`) |
 | `summary_language` | language the model should write the summary in (default: `English`) |

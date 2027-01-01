@@ -32,10 +32,12 @@ def run_git(repo_path: Path, args: list[str], timeout: int = 15) -> tuple[bool, 
     """Run a git command and return (success, stdout, stderr). Errors are never swallowed."""
     try:
         result = subprocess.run(
-            ["git", *args],
+            ["git", "-c", "core.quotePath=false", *args],  # file names as they are, not as octal escapes
             cwd=str(repo_path),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
