@@ -28,8 +28,13 @@ _MESSAGE_RE = re.compile(
 )
 
 
-def run_git(repo_path: Path, args: list[str], timeout: int = 15) -> tuple[bool, str, str | None]:
-    """Run a git command and return (success, stdout, stderr). Errors are never swallowed."""
+def run_git(repo_path: Path, args: list[str], timeout: int = 15,
+            exact_names: bool = False) -> tuple[bool, str, str | None]:
+    """Run a git command and return (success, stdout, stderr). Errors are never swallowed.
+
+    Bytes that are not UTF-8 become replacement characters, which can be shown but no longer name a file.
+    Pass `exact_names=True` where the output is used to open files.
+    """
     try:
         result = subprocess.run(
             ["git", "-c", "core.quotePath=false", *args],  # file names as they are, not as octal escapes
@@ -37,7 +42,7 @@ def run_git(repo_path: Path, args: list[str], timeout: int = 15) -> tuple[bool, 
             capture_output=True,
             text=True,
             encoding="utf-8",
-            errors="replace",
+            errors="surrogateescape" if exact_names else "replace",
             timeout=timeout,
             check=False,
         )
@@ -178,9 +183,11 @@ def compute_working_tree_fingerprint(repo_path: Path, state: GitState) -> str:
 
     h = hashlib.sha256()
     h.update(state.fingerprint().encode("utf-8"))
-    for rel in sorted(set(state.changed_files) | set(state.untracked_files)):
+    ok, out, _ = run_git(repo_path, ["status", "--porcelain=v2", "-z", "-uall"], exact_names=True)
+    changed, untracked = parse_porcelain_v2(out) if ok else (state.changed_files, state.untracked_files)
+    for rel in sorted(set(changed) | set(untracked)):
         h.update(b"\0")
-        h.update(rel.encode("utf-8"))
+        h.update(rel.encode("utf-8", "surrogateescape"))
         full = repo_path / rel
         if full.is_file():
             try:

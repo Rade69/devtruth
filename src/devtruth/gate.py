@@ -191,8 +191,8 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
         if not_run:
             checks.append({
                 "id": "a", "name": "tests", "status": "warn",
-                "detail": f"fresh trace passes, but {len(not_run)} test file(s) changed by the branch did not run "
-                          f"({', '.join(not_run[:5])})",
+                "detail": f"fresh trace passes, but no trace shows that {len(not_run)} test file(s) changed by the "
+                          f"branch ran ({', '.join(not_run[:5])})",
                 "known_failures": te.get("known_failures") or [],
                 "new_failures": [],
             })
@@ -274,7 +274,7 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
     if risk.get("level") == "high":
         indep = [
             r for r in (item.get("reviews") or [])
-            if r.get("qualified", True) and r.get("independent", True) is not False
+            if r.get("qualified", True)  # `review_independent` is already applied here
         ]
         unsigned = [r["path"] for r in (item.get("reviews") or []) if r.get("independent", True) is None]
         if not indep:
@@ -294,7 +294,7 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
             checks.append({
                 "id": "c", "name": "review", "status": "pass",
                 "detail": (f"independent review present: {names}" if any(r.get("independent", True) for r in indep)
-                           else f"review present: {names} (independence unknown, `review_independent` is off)"),
+                           else f"review present: {names} (independence not required, `review_independent` is off)"),
             })
     else:
         checks.append({

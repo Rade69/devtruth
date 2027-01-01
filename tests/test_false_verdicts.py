@@ -360,7 +360,11 @@ class FalseVerdictTests(unittest.TestCase):
             (["Tests\\\\Feature\\\\FooTest"], ["tests/Feature/FooTest.php", "tests/Unit/FooTest.php"], ["tests/Feature/FooTest.php"]),
             (["tests/FooTest.php::it works"], ["tests/FooTest.php", "pkg/tests/FooTest.php"], ["tests/FooTest.php"]),
             (["com.example.FooTest"], ["src/test/java/com/example/FooTest.java"], ["src/test/java/com/example/FooTest.java"]),
-            (["two words/test_x.py Case"], ["two words/test_x.py"], ["two words/test_x.py"]),
+            (["two words/test_x.py"], ["two words/test_x.py"], ["two words/test_x.py"]),
+            (["pkg/two words/test_x.py::test_a"], ["two words/test_x.py", "pkg/two words/test_x.py"], ["pkg/two words/test_x.py"]),
+            (["P\\Spec\\FooTest"], ["tests/Feature/FooTest.php"], ["tests/Feature/FooTest.php"]),  # the only FooTest there is
+            (["P\\Spec\\FooTest"], ["tests/Feature/FooTest.php", "tests/Unit/FooTest.php"], []),
+            (["tests/test_other.py::reads test_user"], both[:1], []),  # only mentioned in the name of another test
             (["src/a.test.ts"], ["src/a.test.ts", "src/a.test.tsx"], ["src/a.test.ts"]),
         ):
             with self.subTest(executed=executed):
@@ -424,9 +428,9 @@ class FalseVerdictTests(unittest.TestCase):
                 self.assertEqual(extract_test_claims(text)["claims_pass"], expected)
 
     def test_deleted_file_is_noticed_without_a_usable_reflog(self) -> None:
-        for case in ("expired", "old commit date"):
+        for case in ("expired", "old commit date", "expired, old commit date"):
             with self.subTest(case=case):
-                self.repo = self.tmp / case.replace(" ", "-")
+                self.repo = self.tmp / case.replace(" ", "-").replace(",", "")
                 self.repo.mkdir()
                 self.start({"src/gone.py": "1\n"})
                 self.write("src/app.py", "v = 2\n")
@@ -435,8 +439,8 @@ class FalseVerdictTests(unittest.TestCase):
                 self.assertEqual(self._level(), "FRESH_PASS")
                 time.sleep(0.02)
                 self.git("rm", "-q", "src/gone.py")
-                self.git("commit", "-m", "Remove", when=978307200 if case == "old commit date" else None)
-                if case == "expired":
+                self.git("commit", "-m", "Remove", when=978307200 if "old" in case else None)
+                if "expired" in case:
                     self.git("reflog", "expire", "--expire=now", "--all")
                 self.assertEqual(self._level(), "STALE")
 
@@ -459,6 +463,56 @@ class FalseVerdictTests(unittest.TestCase):
         time.sleep(0.02)
         (self.repo / "vendorlib/gone.py").unlink()
         self.assertEqual(self._level(), "STALE")
+
+    def test_matching_many_tests_is_fast(self) -> None:
+        files = [f"tests/a/test_{i}.py" for i in range(1000)]
+        started = time.monotonic()
+        self.assertEqual(covered_test_files(files, [f"tests.a.test_{i}.Case" for i in range(1000)], files), files)
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_change_in_a_file_with_an_undecodable_name_is_noticed(self) -> None:
+        self.start()
+        path = os.fsencode(self.repo) + b"/src/bad-\xff.py"
+        try:
+            with open(path, "w") as fh:
+                fh.write("1\n")
+        except OSError:
+            self.skipTest("the file system does not allow such a name")
+        self.commit("Add file")
+        self.trace()
+        self.assertEqual(self._level(), "FRESH_PASS")
+        time.sleep(0.02)
+        with open(path, "w") as fh:
+            fh.write("2\n")
+        self.assertEqual(self._level(), "STALE")
+        run_verify_and_stamp(self.repo, "true")
+        with open(path, "w") as fh:
+            fh.write("3\n")
+        self.assertNotEqual(self.item()["verify"]["freshness"], "FRESH_PASS")
+
+    def test_own_review_counts_when_independence_is_not_required(self) -> None:
+        for required, status in ((True, "fail"), (False, "pass")):
+            with self.subTest(review_independent=required):
+                self.repo = self.tmp / f"own-{required}"
+                self.repo.mkdir()
+                self.start(risk_paths=["src/*"], review_independent=required)
+                self.write("src/app.py", "v = 2\n")
+                self.commit("Change app")
+                self.report()
+                sha = self.git("rev-parse", "--short=9", "HEAD")
+                self.write("agent_reports/thing-review.md",
+                           f"---\nagent: pi-1\nreport_type: review\n---\n# thing review\nBranch `{BRANCH}`. Commit `{sha}`.\n")
+                check = self.check("review")
+                self.assertEqual(check["status"], status)
+                self.assertNotIn("independent review present", check["detail"])
+
+    def test_missing_trace_of_a_changed_test_is_not_called_a_test_that_did_not_run(self) -> None:
+        self.start()
+        self.write("src/__tests__/helper.js", "1\n")
+        self.commit("Add helper")
+        self.report()
+        self.trace()
+        self.assertIn("no trace shows", self.check("tests")["detail"])
 
 
 if __name__ == "__main__":

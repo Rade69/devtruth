@@ -1300,7 +1300,7 @@ def collect_work_items(
             if i["state"] not in ("TRANSFERRED", "MERGED", "LONG_LIVED")
             and (i.get("risk") or {}).get("level") == "high"
             and not any(
-                r.get("qualified", True) and r.get("independent", True) is not False
+                r.get("qualified", True)
                 for r in (i.get("reviews") or [])
             )
         ),

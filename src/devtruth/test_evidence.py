@@ -65,7 +65,7 @@ def _read_junit(path: Path) -> dict[str, Any] | None:
             if case.find("skipped") is not None:
                 skipped += 1
             else:
-                names.append(f"{cfile} {cclass}")
+                names += [cfile, cclass]
     if not total:
         return None
     return {"total": total, "failed": failed, "skipped": skipped, "names": names, "failed_cases": failed_cases}
@@ -169,7 +169,7 @@ def _removed_at(root: Path, rel: str) -> float:
 
 
 def _listed_files(worktree: Path, *what: str) -> list[str] | None:
-    ok, out, _ = run_git(worktree, ["ls-files", "-z", *what])
+    ok, out, _ = run_git(worktree, ["ls-files", "-z", *what], exact_names=True)
     return [rel for rel in out.split("\0") if rel] if ok else None
 
 
@@ -219,10 +219,10 @@ def _head_when(worktree: Path, written: float) -> str | None:
 def _deleted_after(worktree: Path, written: float) -> bool:
     """True if a commit made after `written` removed a file that was still there when the trace was written."""
     then = _head_when(worktree, written)
-    if then is None:  # only the commit date is left; the same second counts as later
-        ok, out, _ = run_git(worktree, ["log", "-1", "--format=%ct", "HEAD"])
-        return not ok or int(out.strip() or 0) >= int(written)
-    ok, deleted, _ = run_git(worktree, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", then, "HEAD"])
+    if then is None:
+        return True  # a commit date can be set to anything, so nothing else can rule out a deletion
+    ok, deleted, _ = run_git(worktree, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", then, "HEAD"],
+                             exact_names=True)
     return not ok or any(not (worktree / rel).exists() and _removed_at(worktree, rel) > written
                          for rel in deleted.split("\0") if rel)
 
@@ -241,24 +241,26 @@ def changed_test_files(files: list[str], markers: list[str]) -> list[str]:
             if any(m in f for m in markers) and (_TEST_FILE_RE.match(Path(f).name) or _JS_TESTS_RE.search(f))]
 
 
-def _match_strength(file: str, name: str) -> tuple[bool, int, bool] | None:
-    """How closely the name of an executed test (`tests/a/FooTest.php::it`, `tests.a.test_foo`) points to `file`.
+def _match_strength(file: str, ident: str, unique: bool) -> tuple[bool, int, bool] | None:
+    """How closely one identifier of an executed test (`tests/a/FooTest.php`, `tests.a.test_foo`) points to `file`.
 
-    Folders are compared from the file name outwards; a different folder means another file with the same name.
+    Folders are compared from the file name outwards; a different folder means another file with the same name,
+    unless the project has only one such file (a PHP namespace need not follow the folders).
     """
     path = Path(file)
     folders = [p.casefold() for p in re.split(r"[./\\]+", str(path.parent)) if p]
     best = None
-    for m in re.finditer(rf"(?<!\w){re.escape(path.stem)}(?!\w)", name):
-        before = re.search(r"[^\s:]*$", name[:m.start()])[0]
+    for m in re.finditer(rf"(?<!\w){re.escape(path.stem)}(?!\w)", ident):
+        before = re.sub(r"^[^/\\]*:", "", ident[:m.start()])  # Vitest writes `project:path`
         if before and before[-1] not in "./\\":
             continue
         named = [p.casefold() for p in re.split(r"[./\\]+", before) if p]
         shared = min(len(named), len(folders))
         if named[len(named) - shared:] != folders[len(folders) - shared:]:
-            continue
-        after = name[m.end():]
-        has_suffix = re.match(rf"{re.escape(path.suffix)}(?!\w)", after) is not None
+            if not unique:
+                continue
+            shared = 0
+        has_suffix = re.match(rf"{re.escape(path.suffix)}(?!\w)", ident[m.end():]) is not None
         strength = (has_suffix, shared, len(named) == len(folders))
         best = max(best, strength) if best else strength
     return best
@@ -269,15 +271,22 @@ def covered_test_files(test_files: list[str], executed: list[str], all_tests: li
 
     `all_tests` are the test files of the project: a name that fits several of them equally well covers none.
     """
+    idents = {entry.split("::", 1)[0] for entry in executed} - {""}  # after `::` comes the name of a case
+    by_word: dict[str, list[str]] = {}
+    for ident in idents:
+        for word in set(re.findall(r"\w+", ident)):
+            by_word.setdefault(word, []).append(ident)
+    by_stem: dict[str, set[str]] = {}
+    for f in [*all_tests, *test_files]:
+        by_stem.setdefault(Path(f).stem, set()).add(f)
     covered = []
     for file in test_files:
-        if " " in file and any(file in entry for entry in executed):  # such a path does not survive the split below
-            covered.append(file)
-            continue
-        rivals = [f for f in all_tests if f != file and Path(f).stem == Path(file).stem]
-        for name in (part for entry in executed for part in entry.split()):
-            own = _match_strength(file, name)
-            if own and all((_match_strength(r, name) or (False, -1, False)) < own for r in rivals):
+        stem = Path(file).stem
+        rivals = by_stem[stem] - {file}
+        candidates = min((by_word.get(w, []) for w in re.findall(r"\w+", stem)), key=len, default=idents)
+        for ident in candidates:
+            own = _match_strength(file, ident, not rivals)
+            if own and all((_match_strength(r, ident, False) or (False, -1, False)) < own for r in rivals):
                 covered.append(file)
                 break
     return covered
@@ -327,7 +336,7 @@ def collect_test_evidence(
     known_pats = known_failures or []
     sources_spec = list(_DEFAULT_SOURCES) + [("junit", g) for g in (extra_globs or [])]
     found = [(kind, path) for kind, pattern in sources_spec for path in _find_files(worktree, pattern)]
-    changed_tests = [f for f in changed_test_files(changed_files, test_markers) if (worktree / f).exists()]
+    changed_tests = [f for f in changed_test_files(changed_files, test_markers) if "\ufffd" in f or (worktree / f).exists()]
     roots = [worktree, *_submodules(worktree)] if found else []
     last_change = max((_last_change_time(root, {path for _, path in found}) for root in roots), default=0.0)
     all_tests = changed_test_files(_listed_files(worktree) or [], test_markers) if found and changed_tests else []
@@ -422,7 +431,8 @@ def collect_test_evidence(
             )
     else:
         level = "STALE"
-        reason = "Test results exist, but the code changed after they were written."
+        reason = ("Test results exist, but the code changed after they were written, or the reflog no longer "
+                  "reaches back far enough to tell.")
     return {
         "level": level,
         "reason": reason,

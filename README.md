@@ -53,9 +53,10 @@ branch changed.
 
 - `FRESH`: no file in the worktree changed after the trace was written. Committing the code you just tested keeps it fresh.
 - `STALE`: the code changed after the tests ran, so the result says nothing about the current code.
-- A trace in which every test was skipped counts as no trace. `gate` also warns when a test file changed by the branch did not run, even if a `verify` stamp passes.
+- A trace in which every test was skipped counts as no trace. `gate` also warns when no trace shows that a test file changed by the branch ran, even if a `verify` stamp passes.
 - Files that Git ignores are not watched. If the tests depend on one (a local `.env`, generated code), changing it does not make the trace stale.
 - Switching to another branch and back, `git stash` or `chmod` can make a trace `STALE` although the code is the same again. The trace does not record which content was tested, so the tool asks for a new run instead of guessing.
+- A deleted file is found through the reflog. If the reflog no longer reaches back to the test run (expired or disabled), the trace is `STALE`. The reflog dates are trusted: a back-dated commit made after the reflog expired can hide a deletion.
 - No trace is not a failure. It only means the tool cannot tell.
 
 Honest limit: a file's modification time can be faked, and a partial run overwrites a full one. This is evidence that a runner wrote
