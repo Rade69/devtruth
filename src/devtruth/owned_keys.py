@@ -105,12 +105,16 @@ def scan_owned_key_files(
     if not changed_json:
         return []
 
+    # Compare with the point where the branch forked: keys added on the base later are not removals by the branch.
+    ok_mb, mb_out, _ = run_git(repo_path, ["merge-base", base_ref, branch])
+    fork = mb_out.strip() if ok_mb and mb_out.strip() else base_ref
+
     file_pairs: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     for rel in changed_json:
         head_d = _load_json_at_ref(repo_path, branch, rel)
         if head_d is None:
             continue
-        base_d = _load_json_at_ref(repo_path, base_ref, rel) or {}
+        base_d = _load_json_at_ref(repo_path, fork, rel) or {}
         file_pairs[rel] = (base_d, head_d)
 
     # Also include sibling JSON files in the same directories when checking key parity!

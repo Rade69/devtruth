@@ -29,6 +29,7 @@ from typing import Any
 
 from devtruth.config import load_config
 from devtruth.git_truth import detect_default_branch, run_git
+from devtruth.test_evidence import changed_test_files, covered_test_files
 
 MAX_TAIL = 3000
 
@@ -98,6 +99,16 @@ def compare_cases(base: dict[str, str], head: dict[str, str]) -> dict[str, list[
             out["still_failing"].append(cid)
     out["removed"] = [cid for cid in base if cid not in head]
     return {k: sorted(v) for k, v in out.items()}
+
+
+def head_outcome(proof: dict[str, Any]) -> str:
+    """`pass`, `fail` or `unknown`. A run that executed no test, or died without a failed test, proves nothing."""
+    head = proof["head"]
+    if head["failed"] or proof["counts"]["broken"]:
+        return "fail"
+    if head["exit_code"] == 0 and head["tests"] > head.get("skipped", 0):
+        return "pass"
+    return "unknown"
 
 
 def _export(repo: Path, rev: str, dest: Path) -> None:
@@ -224,7 +235,10 @@ def prove(repo_path: Path, branch: str, cmd: str | None = None, timeout: int | N
             run["failure_samples"] = fails
             run["tests"] = len(cases[label])
             run["failed"] = sum(1 for s in cases[label].values() if s == "fail")
+            run["skipped"] = sum(1 for s in cases[label].values() if s == "skip")
             results[label] = run
+    results["head"]["changed_tests_covered"] = covered_test_files(
+        changed_test_files(item["git"]["files"], cfg.test_markers), [cid for cid, s in cases["head"].items() if s != "skip"])
     if not cases["head"]:
         notes.append("The head run produced no JUnit results; the comparison is empty. Check `prove_cmd` and its output tail.")
     diff = compare_cases(cases["base"], cases["head"])

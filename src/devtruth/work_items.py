@@ -38,8 +38,8 @@ from devtruth.report_audit import (
     extract_claimed_paths,
     path_covered_by_folders,
 )
-from devtruth.prove import read_proof
-from devtruth.test_evidence import collect_test_evidence, extract_test_claims, judge_test_claims
+from devtruth.prove import head_outcome, read_proof
+from devtruth.test_evidence import changed_test_files, collect_test_evidence, extract_test_claims, judge_test_claims
 from devtruth.verify_stamp import read_verify_stamp
 
 
@@ -763,6 +763,9 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
             issues.append(f"{c['broken']} test(s) BROKEN by the change (passed at the base, fail now)")
         if pf["head"]["failed"]:
             issues.append(f"{pf['head']['failed']} test(s) still failing at the head")
+        if head_outcome(pf) == "unknown":
+            issues.append(f"the proof run gave no usable result (exit {pf['head']['exit_code']}, "
+                          f"{pf['head']['tests']} tests), so it confirms nothing")
     elif pf:
         issues.append("a proof exists for this commit, but there are uncommitted changes after it")
 
@@ -803,6 +806,10 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
                     lbl += f" ({fd['critical']}C/{fd['important']}I/{fd['minor']}M)"
                 rev_labels.append(lbl)
             msg += "; reviewed by: " + ", ".join(rev_labels)
+        if git["dirty_count"]:
+            return "NEEDS_ATTENTION", (
+                f"{msg} · ATTENTION: {git['dirty_count']} uncommitted files in the worktree were NOT transferred."
+            )
         return "TRANSFERRED", msg + "."
     elif (
         merge_outcome == "CONFLICT"
@@ -1153,8 +1160,10 @@ def collect_work_items(
         for r in raw_reviews:
             rev_agents = r.get("agents") or []
             rev_agent_str = (r.get("agent") or "").strip()
-            independent = True
-            if impl_agents_lower and rev_agents:
+            independent: bool | None = True
+            if not rev_agents:
+                independent = None  # nobody signed the review, so it cannot be told apart from a self-review
+            elif impl_agents_lower:
                 if any(a.lower() in impl_agents_lower for a in rev_agents):
                     independent = False
             matches_pattern = (
@@ -1194,7 +1203,7 @@ def collect_work_items(
             if item["git"].get("long_lived") or item["git"].get("merged")
             else collect_test_evidence(
                 Path(wt) if wt else None, item["branch"], item["git"]["files"],
-                item["git"].get("dirty_sample") or [], cfg.test_markers, cfg.test_result_globs,
+                cfg.test_markers, cfg.test_result_globs,
                 known_failures=cfg.known_failures,
             )
         )
@@ -1235,16 +1244,23 @@ def collect_work_items(
         item["owned_key_findings"] = owned_key_findings
         proof = None if item["git"].get("long_lived") or item["git"].get("merged") else read_proof(resolved, item["branch"])
         item["proof"] = proof
-        if proof and not item["git"]["dirty_count"]:
+        outcome = head_outcome(proof) if proof else "unknown"
+        if proof and outcome != "unknown" and not item["git"]["dirty_count"]:
             hd = proof["head"]
+            changed_tests = [t for t in changed_test_files(item["git"]["files"], cfg.test_markers)
+                             if run_git(resolved, ["cat-file", "-e", f"{item['branch']}:{t}"])[0]]
+            covered_tests = hd.get("changed_tests_covered") or []
             src = {
                 "kind": "proof", "path": f"devtruth prove @ {proof['head_sha'][:8]}", "age_seconds": 0,
-                "after_last_change": True, "total": hd["tests"], "failed": hd["failed"], "skipped": 0,
-                "unit": "tests", "unknown_total": hd["tests"] == 0, "changed_tests_covered": 0, "changed_tests_total": 0,
+                "after_last_change": True, "total": hd["tests"], "failed": hd["failed"],
+                "skipped": hd.get("skipped", 0), "unit": "tests", "unknown_total": hd["tests"] == 0,
+                "changed_tests_covered": sum(t in covered_tests for t in changed_tests),
+                "changed_tests_total": len(changed_tests),
             }
             ev = item["test_evidence"]
             ev["sources"] = [src] + ev.get("sources", [])
-            ev["level"] = "FRESH_FAIL" if hd["failed"] or proof["counts"]["broken"] else "FRESH_PASS"
+            ev["level"] = "FRESH_FAIL" if outcome == "fail" else "FRESH_PASS"
+            ev["changed_tests_missing"] = [t for t in changed_tests if t not in covered_tests]
             ev["reason"] = "devtruth prove ran the tests at the base and at this exact commit."
         item["test_claim_check"] = judge_test_claims(
             (item.get("report") or {}).get("test_claims"), item["test_evidence"]
@@ -1278,7 +1294,7 @@ def collect_work_items(
             if i["state"] not in ("TRANSFERRED", "MERGED", "LONG_LIVED")
             and (i.get("risk") or {}).get("level") == "high"
             and not any(
-                r.get("qualified", True) and r.get("independent", True)
+                r.get("qualified", True) and r.get("independent", True) is not False
                 for r in (i.get("reviews") or [])
             )
         ),

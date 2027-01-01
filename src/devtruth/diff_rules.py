@@ -78,6 +78,9 @@ def scan_diff_text(diff_text: str, rules: list[dict[str, Any]]) -> list[dict[str
         if raw_line.startswith("new file mode "):
             is_new_file = True
             continue
+        if raw_line.startswith("rename to ") and current_file is None:
+            _check_path(raw_line.removeprefix("rename to ").strip())  # a pure rename has no `+++` line
+            continue
         if raw_line.startswith("+++ "):
             target = raw_line[4:].strip()
             if target == "/dev/null":
@@ -125,7 +128,7 @@ def scan_diff_rules(
         return []
     ok, diff_out, _ = run_git(
         repo_path,
-        ["diff", "--unified=0", "--no-color", "--diff-filter=AM", f"{base_ref}...{branch}"],
+        ["diff", "--unified=0", "--no-color", "--diff-filter=ACMRT", f"{base_ref}...{branch}"],
         timeout=20,
     )
     if not ok or not diff_out:

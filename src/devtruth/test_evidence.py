@@ -2,8 +2,8 @@
 
 Test runners leave traces on disk: JUnit XML files, the Vitest `results.json`, the PHPUnit/Pest result cache,
 the pytest cache. This module only reads those files and ties them to the code state: a trace is `FRESH` only
-if it was written after the last change of the branch (latest commit and any dirty file); it is `STALE` if
-the code changed afterwards; `NONE` if no trace exists. It also checks whether the trace mentions the test
+if no file of the worktree changed after it was written (committing the tested code changes nothing); it is
+`STALE` if the code changed afterwards; `NONE` if no trace of an executed test exists. It also checks whether the trace mentions the test
 files that the branch changed.
 
 Honest limit: a file's modification time can be faked. This is evidence that a runner wrote results,
@@ -64,7 +64,8 @@ def _read_junit(path: Path) -> dict[str, Any] | None:
                 failed_cases.append({"label": label, "file": cfile, "classname": cclass, "name": cname})
             if case.find("skipped") is not None:
                 skipped += 1
-            names.append(f"{cfile} {cclass}")
+            else:
+                names.append(f"{cfile} {cclass}")
     if not total:
         return None
     return {"total": total, "failed": failed, "skipped": skipped, "names": names, "failed_cases": failed_cases}
@@ -147,15 +148,70 @@ def _find_files(root: Path, pattern: str) -> list[Path]:
     return found
 
 
-def _last_change_time(repo: Path, branch: str, dirty: list[str]) -> float:
-    ok, out, _ = run_git(repo, ["log", "-1", "--format=%ct", branch])
-    latest = float(out.strip()) if ok and out.strip().isdigit() else 0.0
-    for rel in dirty:
-        try:
-            latest = max(latest, (repo / rel).stat().st_mtime)
-        except OSError:
+def _changed_at(path: Path) -> float | None:
+    """When the file last changed on disk. ctime also catches an edit that restores an old modification time."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return max(st.st_mtime, st.st_ctime)
+
+
+def _removed_at(root: Path, rel: str) -> float:
+    """Latest possible time `rel` was deleted: the last change of its nearest folder that still exists."""
+    folder = (root / rel).parent
+    while folder != root and not folder.is_dir():
+        folder = folder.parent
+    try:
+        return folder.stat().st_mtime
+    except OSError:
+        return float("inf")
+
+
+def _last_change_time(worktree: Path, traces: set[Path]) -> float:
+    """Last change of any tracked or untracked (not ignored) file, from the disk and not from commit dates."""
+    ok, out, _ = run_git(worktree, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    if not ok:
+        return float("inf")  # unknown must not look fresh
+    latest = 0.0
+    for rel in filter(None, out.split("\0")):
+        path = worktree / rel
+        if path in traces:
             continue
+        changed = _changed_at(path)
+        latest = max(latest, _removed_at(worktree, rel) if changed is None else changed)
     return latest
+
+
+def _deleted_after(worktree: Path, written: float) -> bool:
+    """True if a commit made after `written` removed a file that was still there when the trace was written.
+
+    The reflog counts whole seconds, so it looks one second further back; the folder time decides the rest.
+    """
+    ok, out, _ = run_git(worktree, ["log", "-1", "--format=%ct", "HEAD"])
+    ok_d, deleted, _ = run_git(
+        worktree, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", f"HEAD@{{{int(written) - 1}}}", "HEAD"])
+    if not ok_d:  # no reflog: only the commit date is left
+        return not ok or float(out.strip() or "inf") > written
+    return any(not (worktree / rel).exists() and _removed_at(worktree, rel) > written
+               for rel in filter(None, deleted.split("\0")))
+
+
+_RENAME_BRACES_RE = re.compile(r"\{[^{}]* => ([^{}]*)\}")
+_TEST_FILE_RE = re.compile(r"^(?:test_.+|.+[_.-](?:test|spec)|.+(?:Test|Tests|Spec))\.[A-Za-z]+$")
+
+
+def changed_test_files(files: list[str], markers: list[str]) -> list[str]:
+    """Changed files matching `test_markers` that a runner would list as tests (not helpers or fixtures). Resolves `a/{old => new}/b`."""
+    resolved = [_RENAME_BRACES_RE.sub(r"\1", f).replace("//", "/").rsplit(" => ", 1)[-1] for f in files]
+    return [f for f in resolved if any(m in f for m in markers) and _TEST_FILE_RE.match(Path(f).name)]
+
+
+def covered_test_files(test_files: list[str], executed: list[str]) -> list[str]:
+    """Those of `test_files` that appear among the names of executed tests."""
+    haystack = " ".join(executed)
+    return [f for f in test_files
+            if f in haystack or re.search(rf"(?<!\w){re.escape(Path(f).stem)}(?!\w)", haystack)]
 
 
 def _case_is_known(case: dict[str, str], patterns: list[str]) -> bool:
@@ -183,7 +239,6 @@ def collect_test_evidence(
     worktree: Path | None,
     branch: str,
     changed_files: list[str],
-    dirty_files: list[str],
     test_markers: list[str],
     extra_globs: list[str] | None = None,
     known_failures: list[str] | None = None,
@@ -201,48 +256,51 @@ def collect_test_evidence(
         }
     known_pats = known_failures or []
     sources_spec = list(_DEFAULT_SOURCES) + [("junit", g) for g in (extra_globs or [])]
-    last_change = _last_change_time(worktree, branch, dirty_files)
-    changed_tests = [f for f in changed_files if any(m in f for m in test_markers)]
+    found = [(kind, path) for kind, pattern in sources_spec for path in _find_files(worktree, pattern)]
+    last_change = _last_change_time(worktree, {path for _, path in found}) if found else 0.0
+    changed_tests = [f for f in changed_test_files(changed_files, test_markers) if (worktree / f).exists()]
+    covered_fresh: set[str] = set()
     now = time.time()
     seen: set[Path] = set()
     sources: list[dict[str, Any]] = []
-    for kind, pattern in sources_spec:
-        for path in _find_files(worktree, pattern):
-            if path in seen:
-                continue
-            seen.add(path)
-            info = _READERS[kind](path)
-            if info is None:
-                continue
-            mtime = path.stat().st_mtime
-            haystack = " ".join(info["names"])
-            covered = [t for t in changed_tests if Path(t).stem in haystack or t in haystack]
-            known_list: list[str] = []
-            new_list: list[str] = []
-            for fc in info.get("failed_cases") or []:
-                if _case_is_known(fc, known_pats):
-                    known_list.append(fc["label"])
-                else:
-                    new_list.append(fc["label"])
-            untracked_fails = max(0, info["failed"] - (len(known_list) + len(new_list)))
-            sources.append({
-                "kind": kind,
-                "path": str(path.relative_to(worktree)),
-                "age_seconds": max(0, int(now - mtime)),
-                "after_last_change": mtime >= last_change,
-                "total": info["total"],
-                "failed": info["failed"],
-                "known_failed": len(known_list),
-                "new_failed": len(new_list) + untracked_fails,
-                "known_failures": known_list[:50],
-                "new_failures": new_list[:50],
-                "skipped": info.get("skipped", 0),
-                "unit": info.get("unit", "tests"),
-                "unknown_total": bool(info.get("unknown_total")),
-                "changed_tests_covered": len(covered),
-                "changed_tests_total": len(changed_tests),
-                "_mtime": mtime,
-            })
+    for kind, path in found:
+        if path in seen:
+            continue
+        seen.add(path)
+        info = _READERS[kind](path)
+        if info is None:
+            continue
+        mtime = path.stat().st_mtime
+        is_fresh = mtime >= last_change and not _deleted_after(worktree, mtime)
+        covered = covered_test_files(changed_tests, info["names"])
+        if is_fresh:
+            covered_fresh.update(covered)
+        known_list: list[str] = []
+        new_list: list[str] = []
+        for fc in info.get("failed_cases") or []:
+            if _case_is_known(fc, known_pats):
+                known_list.append(fc["label"])
+            else:
+                new_list.append(fc["label"])
+        untracked_fails = max(0, info["failed"] - (len(known_list) + len(new_list)))
+        sources.append({
+            "kind": kind,
+            "path": str(path.relative_to(worktree)),
+            "age_seconds": max(0, int(now - mtime)),
+            "after_last_change": is_fresh,
+            "total": info["total"],
+            "failed": info["failed"],
+            "known_failed": len(known_list),
+            "new_failed": len(new_list) + untracked_fails,
+            "known_failures": known_list[:50],
+            "new_failures": new_list[:50],
+            "skipped": info.get("skipped", 0),
+            "unit": info.get("unit", "tests"),
+            "unknown_total": bool(info.get("unknown_total")),
+            "changed_tests_covered": len(covered),
+            "changed_tests_total": len(changed_tests),
+            "_mtime": mtime,
+        })
     if not sources:
         return {
             "level": "NONE",
@@ -257,6 +315,17 @@ def collect_test_evidence(
     for s in sources:
         s.pop("_mtime")
     fresh = [s for s in sources if s["after_last_change"]]
+    if fresh and all(s["total"] <= s["skipped"] and not s["failed"] for s in fresh):
+        return {
+            "level": "NONE",
+            "reason": "The trace lists no executed test (all skipped, or the number is unknown).",
+            "sources": sources[:5],
+            "known_failed": 0,
+            "new_failed": 0,
+            "known_failures": [],
+            "new_failures": [],
+            "changed_tests_missing": changed_tests,
+        }
     pool = fresh or sources
     top = pool[0]
     new_failed_total = max(s["new_failed"] for s in pool)
@@ -289,6 +358,7 @@ def collect_test_evidence(
         "new_failed": new_failed_total,
         "known_failures": top["known_failures"],
         "new_failures": top["new_failures"],
+        "changed_tests_missing": [t for t in changed_tests if t not in covered_fresh],
     }
 
 
@@ -351,4 +421,4 @@ def judge_test_claims(claims: dict[str, Any] | None, evidence: dict[str, Any]) -
         return {"verdict": "STALE_EVIDENCE",
                 "detail": "The report says tests passed, but the code changed after the only trace was written."}
     return {"verdict": "UNPROVEN",
-            "detail": "The report says tests passed, but no test trace exists to confirm it."}
+            "detail": "The report says tests passed, but no trace of an executed test confirms it."}

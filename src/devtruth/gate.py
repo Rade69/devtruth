@@ -55,7 +55,7 @@ def _primary_reason(verdict: str, checks: list[dict[str, Any]]) -> str:
     if verdict == "TRANSFERRED":
         return "transferred"
     if verdict == "PARTIALLY_TRANSFERRED":
-        return "partial"
+        return "dirty" if any(c.get("name") == "worktree" for c in checks) else "partial"
     if verdict == "READY":
         return "clean"
     order = {"merge": "conflict", "report": "report", "tests": "tests", "review": "review",
@@ -77,13 +77,22 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
     t_state = transfer.get("state", "none")
     integration_ref = transfer.get("integration_ref") or base_branch or git.get("base_ref") or "base"
 
-    # Fast-path: ALL commits already transferred by exact patch-id -> TRANSFERRED (exit 0)
+    # Fast-path: ALL commits already transferred by exact patch-id -> TRANSFERRED (exit 0),
+    # unless uncommitted work is left behind in the worktree -> PARTIALLY_TRANSFERRED (exit 1)
     if t_state == "transferred":
         n = transfer.get("transferred", 0)
         checks = [{
             "id": "t", "name": "transfer", "status": "pass",
             "detail": f"{n} of {n} commit(s) transferred to `{integration_ref}` (patch-id match); conflict and review checks skipped",
         }]
+        verdict = "TRANSFERRED"
+        if git.get("dirty_count", 0):
+            verdict = "PARTIALLY_TRANSFERRED"
+            checks.append({
+                "id": "d", "name": "worktree", "status": "warn",
+                "detail": f"{git['dirty_count']} uncommitted file(s) were NOT transferred "
+                          f"({', '.join((git.get('dirty_sample') or [])[:5])})",
+            })
         return {
             "repo_path": str(repo),
             "target": target,
@@ -93,9 +102,9 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
             "head_sha": item.get("head_sha"),
             "base_ref": git.get("base_ref"),
             "transfer_state": t_state,
-            "verdict": "TRANSFERRED",
-            "exit_code": EXIT_CODES["TRANSFERRED"],
-            "primary_reason": "transferred",
+            "verdict": verdict,
+            "exit_code": EXIT_CODES[verdict],
+            "primary_reason": _primary_reason(verdict, checks),
             "checks": checks,
             "untransferred_commits": [],
             "diff_findings": [],
@@ -178,7 +187,16 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
             "new_failures": te.get("new_failures") or [],
         })
     elif te_level == "FRESH_PASS":
-        if known_f:
+        not_run = te.get("changed_tests_missing") or []
+        if not_run:
+            checks.append({
+                "id": "a", "name": "tests", "status": "warn",
+                "detail": f"fresh trace passes, but {len(not_run)} test file(s) changed by the branch did not run "
+                          f"({', '.join(not_run[:5])})",
+                "known_failures": te.get("known_failures") or [],
+                "new_failures": [],
+            })
+        elif known_f:
             checks.append({
                 "id": "a", "name": "tests", "status": "warn",
                 "detail": f"fresh trace passes new tests ({known_f} known failure(s), 0 new)",
@@ -253,12 +271,14 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
     if risk.get("level") == "high":
         indep = [
             r for r in (item.get("reviews") or [])
-            if r.get("qualified", True) and r.get("independent", True)
+            if r.get("qualified", True) and r.get("independent", True) is not False
         ]
+        unsigned = [r["path"] for r in (item.get("reviews") or []) if r.get("independent", True) is None]
         if not indep:
             checks.append({
                 "id": "c", "name": "review", "status": "fail",
-                "detail": f"RISKY change without an independent review ({'; '.join(risk.get('reasons') or [])})",
+                "detail": f"RISKY change without an independent review ({'; '.join(risk.get('reasons') or [])})"
+                          + (f"; not counted, no author named: {', '.join(unsigned[:3])}" if unsigned else ""),
             })
         elif all(r.get("covers_head") is False for r in indep):
             names = ", ".join(dict.fromkeys(r.get("agent") or r["path"] for r in indep))

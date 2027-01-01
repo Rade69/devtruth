@@ -604,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "prove":
         from devtruth.config import load_config
-        from devtruth.prove import prove
+        from devtruth.prove import head_outcome, prove
 
         try:
             command = args.cmd or load_config(repo).prove_cmd
@@ -638,7 +638,9 @@ def main(argv: list[str] | None = None) -> int:
                 if proof[label]["tests"] == 0 and proof[label]["output_tail"]:
                     print(f"  --- {label} output (tail) ---\n" + proof[label]["output_tail"][-800:])
             print("  (not isolated; run on this machine)")
-        return 1 if proof["counts"]["broken"] or proof["head"]["failed"] else 0
+        if head_outcome(proof) == "unknown" and not args.json:
+            print(f"  ! The head run gave no usable result (exit {proof['head']['exit_code']}); this is not a pass.")
+        return 0 if head_outcome(proof) == "pass" else 1
 
     if args.command == "models":
         from devtruth.summarize import available_models, is_installed

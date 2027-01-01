@@ -51,8 +51,9 @@ Vitest (`node_modules/.vite/vitest/**/results.json`), the PHPUnit/Pest result ca
 `FRESH_PASS`, `FRESH_FAIL`, `STALE` or no trace, with the number of tests and failures, and whether the trace mentions the test files the
 branch changed.
 
-- `FRESH`: the trace was written after the last change of the branch (latest commit and any uncommitted file).
+- `FRESH`: no file in the worktree changed after the trace was written. Committing the code you just tested keeps it fresh.
 - `STALE`: the code changed after the tests ran, so the result says nothing about the current code.
+- A trace in which every test was skipped counts as no trace. `gate` also warns when a test file changed by the branch did not run.
 - No trace is not a failure. It only means the tool cannot tell.
 
 Honest limit: a file's modification time can be faked, and a partial run overwrites a full one. This is evidence that a runner wrote
@@ -92,7 +93,7 @@ Setup in `.devtruth/config.json` (`devtruth init` proposes a guess):
 
 **This executes code.** It runs only on request (`devtruth prove`, or the "Prove" button after a confirmation), the command comes
 from the project config or your own CLI argument and never from the web page, and there is **no sandbox**: the code runs on your machine with
-your rights, with network access, exactly as when you run the tests yourself. The result says `isolated: false`. A passing proof is
+your rights, with network access, exactly as when you run the tests yourself. The result says `isolated: false`. A head run that executes no test, or stops with an error and no failed test, proves nothing and is not a pass. A passing proof is
 only as good as the tests: it shows these tests, in this environment, not that the change is correct.
 
 ## Commands
@@ -136,7 +137,7 @@ All commands accept `--repo <path>` (default: the current folder).
 | `read_only_words` | words marking a file mention in a report as read-only / command reference (default: `["pušteno", "pročitano", "ran", "read", "referenced"]`) |
 | `review_chain` | e.g. `["claude", "codex"]`: who must review a risky task (a report of type `review`) |
 | `reviewers` | regex list of qualifying reviewer agent names (e.g. `["^pi-\\d+$", "^agy-\\d+$", "^claude$", "^codex$"]`) |
-| `review_independent` | only count a review if its agent differs from the implementation agent (default: `true`) |
+| `review_independent` | only count a review if it names its agent and that agent differs from the implementation agent (default: `true`) |
 | `review_findings_pattern` | regex extracting review finding counts (default matches `0 KRITIČNO, 5 VAŽNO, 4 SITNO` and `0 critical, 5 important, 4 minor`) |
 | `implementer_pattern` | regex extracting the expected implementer from a task file (default: `^\s*Implementer:\s*([A-Za-z][\w-]*-\d+)`) |
 | `summary_language` | language the model should write the summary in (default: `English`) |

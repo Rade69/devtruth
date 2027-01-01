@@ -1032,7 +1032,7 @@ class DevTruthTests(unittest.TestCase):
                 f'<testsuite><testcase file="tests/Unit/OkTest.php" name="test_ok"/>{known_xml}</testsuite>'
             )
             ev8 = collect_test_evidence(
-                wt_dir, "feat/known", ["src/ok.py"], [], ["tests/"],
+                wt_dir, "feat/known", ["src/ok.py"], ["tests/"],
                 known_failures=["tests/Feature/Tenant/Authorization/*"],
             )
             self.assertEqual(ev8["level"], "FRESH_PASS")
@@ -1047,7 +1047,7 @@ class DevTruthTests(unittest.TestCase):
                 f'</testsuite>'
             )
             ev9 = collect_test_evidence(
-                wt_dir, "feat/known", ["src/ok.py"], [], ["tests/"],
+                wt_dir, "feat/known", ["src/ok.py"], ["tests/"],
                 known_failures=["tests/Feature/Tenant/Authorization/*"],
             )
             self.assertEqual(ev9["level"], "FRESH_FAIL")
