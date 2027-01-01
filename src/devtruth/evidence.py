@@ -256,7 +256,7 @@ def build_evidence(
             fact(f"The report lists {cross['commits_claimed']} commit(s): {own} are the branch's own commits, "
                  f"{in_base} already belong to the base `{short}` (older history), "
                  f"{cross['commits_off_branch']} are in the repo but outside the branch, {cross['commits_missing']} do not exist.")
-        text, _ = _read_text(repo, report["path"], 10**7)
+        text, _ = _read_text(Path(report.get("root") or repo), report["path"], 10**7)
         claimed = extract_claimed_paths(text, self_rel_path=report["path"])
         changed = set(files) | set(git["dirty_sample"])
         for c in (cross or {}).get("commits", []):  # the branch may already be merged: also look at the files of the listed commits
@@ -279,8 +279,8 @@ def build_evidence(
     else:
         fact("There is no report for this branch in agent_reports/.")
 
-    task_text, task_cut = _read_text(repo, item["task_file"], max_task_chars)
-    report_text, report_cut = _read_text(repo, report["path"] if report else None, max_report_chars)
+    task_text, task_cut = _read_text(Path(item.get("task_root") or repo), item["task_file"], max_task_chars)
+    report_text, report_cut = _read_text(Path((report or {}).get("root") or repo), report["path"] if report else None, max_report_chars)
 
     rules_text, rules_files = extract_rule_sections(repo, cfg)
     out: list[str] = [f"# Evidence packet: {item['title']}", ""]

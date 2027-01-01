@@ -40,6 +40,7 @@ Changed `src/login.py` and `tests/test_login.py`.
 ```
 
 - Name the branch and the commits that did the work.
+- A report or task file committed (or still uncommitted) on a branch is read from that branch's worktree.
 - Commands work from any folder of the project; `verify` runs your command in the folder you are in.
 - Give every file with its folder; a file in the project root is written `./README.md`.
 

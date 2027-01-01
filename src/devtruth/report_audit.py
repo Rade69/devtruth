@@ -354,10 +354,12 @@ def audit_report(
     report_path: Path,
     base_ref: str | None = None,
     branch: str | None = None,
+    root: str | None = None,
 ) -> dict[str, Any]:
     """Deterministically compare the claims of a Markdown report with the real Git state."""
     repo = repo_path.resolve()
-    report = report_path if report_path.is_absolute() else (repo / report_path)
+    home = Path(root).resolve() if root else repo  # the folder the report lives in (a worktree or `repo`)
+    report = report_path if report_path.is_absolute() else (home / report_path)
     report = report.resolve()
 
     if not report.is_file():
@@ -368,7 +370,7 @@ def audit_report(
         }
 
     try:
-        self_rel = report.relative_to(repo).as_posix()
+        self_rel = report.relative_to(home).as_posix()
     except ValueError:
         self_rel = None
 

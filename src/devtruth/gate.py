@@ -234,7 +234,7 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
             "detail": "no implementation report found for this branch",
         })
     else:
-        audit = audit_report(repo, Path(report["path"]), branch=branch)
+        audit = audit_report(repo, Path(report["path"]), branch=branch, root=report.get("root"))
         ws = report.get("work_status")
         verdict_r = audit.get("verdict")
         if ws == "blocked":

@@ -39,7 +39,7 @@ from devtruth.report_audit import (
     path_covered_by_folders,
 )
 from devtruth.prove import head_outcome, read_proof
-from devtruth.test_evidence import changed_test_files, collect_test_evidence, extract_test_claims, judge_test_claims
+from devtruth.test_evidence import _RENAME_BRACES_RE, changed_test_files, collect_test_evidence, extract_test_claims, judge_test_claims
 from devtruth.verify_stamp import read_verify_stamp
 
 
@@ -108,6 +108,14 @@ def _extract_h1(text: str) -> str | None:
     return None
 
 
+def _own_file(root: Path, path: Path, only: set[str]) -> bool:
+    """`path` is one of `only` and really lies in `root`: a link on a branch must not make us read elsewhere."""
+    try:
+        return path.relative_to(root).as_posix() in only and path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
 def _glob_files(repo_path: Path, patterns: list[str]) -> dict[Path, float]:
     found: dict[Path, float] = {}
     for pattern in patterns:
@@ -120,11 +128,13 @@ def _glob_files(repo_path: Path, patterns: list[str]) -> dict[Path, float]:
     return found
 
 
-def _scan_task_files(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[dict[str, Any]]:
+def _scan_task_files(repo_path: Path, cfg: ProjectConfig, limit: int = 80,
+                     only: set[str] | None = None) -> list[dict[str, Any]]:
     """Read the newer task files according to `task_globs`."""
     key_re = cfg.key_re
     impl_re = re.compile(cfg.implementer_pattern, re.MULTILINE | re.IGNORECASE)
-    files = [(m, p) for p, m in _glob_files(repo_path, cfg.task_globs).items()]
+    files = [(m, p) for p, m in _glob_files(repo_path, cfg.task_globs).items()
+             if only is None or _own_file(repo_path, p, only)]
     if not files:
         return []
     files.sort(key=lambda item: item[0], reverse=True)
@@ -217,14 +227,16 @@ def _extract_review_findings(text: str, pattern: re.Pattern[str]) -> dict[str, A
     return {"text": m.group(0).strip()}
 
 
-def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80) -> list[dict[str, Any]]:
+def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80,
+                  only: set[str] | None = None) -> list[dict[str, Any]]:
     """Read the newer Markdown reports according to `report_globs` (task files are excluded)."""
     key_re = cfg.key_re
     review_alt = "|".join(re.escape(w) for w in cfg.review_words) or "review"
     review_word_re = re.compile(rf"(?:^|[-_ ])(?:{review_alt})(?:[-_ .]|$)", re.IGNORECASE)
     findings_re = re.compile(cfg.review_findings_pattern, re.IGNORECASE)
     task_paths = set(_glob_files(repo_path, cfg.task_globs))
-    files = [(m, p) for p, m in _glob_files(repo_path, cfg.report_globs).items() if p not in task_paths]
+    files = [(m, p) for p, m in _glob_files(repo_path, cfg.report_globs).items()
+             if p not in task_paths and (only is None or _own_file(repo_path, p, only))]
     if not files:
         return []
     files.sort(key=lambda item: item[0], reverse=True)
@@ -914,7 +926,20 @@ def collect_work_items(
         ))
 
     # Indexing for matching: tasks and reports
-    def _find_task(branch_name: str) -> dict[str, Any] | None:
+    pool_by_branch: dict[str, list[dict[str, Any]]] = {}
+    def _branch_docs(wt_path: Path, branch_files: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Task files and reports with the branch's own versions first: what it added or changed, from its worktree."""
+        own = {_RENAME_BRACES_RE.sub(r"\1", f).replace("//", "/").rsplit(" => ", 1)[-1] for f in branch_files}
+        if wt_path == resolved or not own:
+            return tasks, reports
+        merged_docs = []
+        for scan, shared in ((_scan_task_files, tasks), (_scan_reports, reports)):
+            found = [{**d, "root": str(wt_path)} for d in scan(wt_path, cfg, limit=400, only=own)]
+            paths = {d["path"] for d in found}
+            merged_docs.append(found + [d for d in shared if d["path"] not in paths])
+        return merged_docs[0], merged_docs[1]
+
+    def _find_task(branch_name: str, tasks: list[dict[str, Any]]) -> dict[str, Any] | None:
         slug = _slug(branch_name)
         key_in_branch = key_re.search(branch_name)
         branch_task_key = key_in_branch.group(1).upper() if key_in_branch else None
@@ -939,6 +964,8 @@ def collect_work_items(
         task_key: str | None,
         own_shas: set[str] | None = None,
         equiv_shas: set[str] | None = None,
+        *,
+        reports: list[dict[str, Any]],
     ) -> tuple[dict[str, Any] | None, str | None, list[dict[str, Any]]]:
         slug = _slug(branch_name)
         impl_report: dict[str, Any] | None = None
@@ -979,19 +1006,21 @@ def collect_work_items(
             (wt["state"]["changed_files"] + wt["state"]["untracked_files"]) if wt else []
         )
 
-        task = _find_task(branch_name)
+        diff_info = _branch_diff_summary(resolved, branch_name, base_branch)
+        branch_tasks, branch_reports = _branch_docs(wt_path, [*diff_info["files"], *dirty_files])
+        task = _find_task(branch_name, branch_tasks)
         task_key = task["task_key"] if task else None
         if not task_key:
             m = key_re.search(branch_name)
             task_key = m.group(1).upper() if m else None
 
-        diff_info = _branch_diff_summary(resolved, branch_name, base_branch)
+        pool_by_branch[branch_name] = branch_reports
         # Long-lived local branch (unknown base, hundreds of commits): comparing it with one task makes no sense.
         long_lived = (not diff_info["base_known"]) and diff_info["commit_count"] > 300
         if long_lived:
             impl_report, pr_draft_path, review_reports = None, None, []
         else:
-            impl_report, pr_draft_path, review_reports = _find_reports(branch_name, task_key)
+            impl_report, pr_draft_path, review_reports = _find_reports(branch_name, task_key, reports=branch_reports)
         if not task_key and impl_report and impl_report["task_keys"]:
             task_key = impl_report["task_keys"][0]
         merged = False
@@ -1055,6 +1084,7 @@ def collect_work_items(
             "age_seconds": br["age_seconds"],
             "worktree_path": wt["path"] if wt else None,
             "task_file": task["path"] if task else None,
+            "task_root": task.get("root") if task else None,  # worktree it was read from; None = main folder
             "task_implementer": task.get("implementer") if task else None,
             "implementer_check": impl_check,
             "pr_draft": pr_draft_path,
@@ -1088,6 +1118,7 @@ def collect_work_items(
             "report": (
                 {
                     "path": impl_report["path"],
+                    "root": impl_report.get("root"),
                     "agent": impl_report["agent"],
                     "agents": impl_report["agents"],
                     "model": impl_report["model"],
@@ -1142,7 +1173,7 @@ def collect_work_items(
         equiv_shas = {m["as"] for m in transfer.get("matched") or [] if m.get("as")}
         if own_shas or equiv_shas:
             _, _, expanded_reviews = _find_reports(
-                branch_name, item["task_key"], own_shas=own_shas, equiv_shas=equiv_shas
+                branch_name, item["task_key"], own_shas=own_shas, equiv_shas=equiv_shas, reports=pool_by_branch[branch_name]
             )
             seen_paths = {r["path"] for r in raw_reviews}
             for er in expanded_reviews:

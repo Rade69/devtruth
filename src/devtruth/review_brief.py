@@ -186,7 +186,7 @@ def build_review_brief(repo_path: Path, target: str) -> str:
     if not report:
         lines.append("- No implementation report found for this branch.")
     else:
-        audit = audit_report(repo, Path(report["path"]), branch=branch)
+        audit = audit_report(repo, Path(report["path"]), branch=branch, root=report.get("root"))
         lines.append(
             f"- Report: `{report['path']}` (agent: {report.get('agent') or '—'}, "
             f"work_status: {report.get('work_status') or '—'}, check-report: {audit.get('verdict')})"
