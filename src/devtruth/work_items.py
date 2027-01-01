@@ -514,6 +514,7 @@ def _cross_check_report_on_branch(
         "commits_off_branch": len(off_branch_commits),
         "commits": commits_checked,
         "files_verified": files_verified,
+        "files_compared": len(actual_set),  # the M in "does not mention N of M files"
         "unreported_count": len(unreported),
         "unreported_ignored": unreported_ignored,
         "unreported_sample": unreported[:8],
@@ -707,7 +708,7 @@ def _build_developer_summary(item: dict[str, Any]) -> tuple[str, str]:
                     issues.append(f"the report names none of the {changed} changed files")
                 elif cross["unreported_count"] > 0:
                     issues.append(
-                        f"the report does not mention {cross['unreported_count']} of {changed} changed files"
+                        f"the report does not mention {cross['unreported_count']} of {cross['files_compared']} changed files"
                     )
         if report.get("work_status_required") and report.get("work_status") is None:
             issues.append(

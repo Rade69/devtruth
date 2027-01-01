@@ -10,7 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from devtruth.git_truth import run_git
+from devtruth.config import load_config
+from devtruth.git_truth import detect_default_branch, run_git
 from devtruth.report_audit import audit_report
 from devtruth.work_items import collect_work_items, resolve_branch_target
 
@@ -442,8 +443,12 @@ def evaluate_gate_all(repo_path: Path, include_transferred: bool = False, limit:
         if ok and len(out.splitlines()) > CHECK_ALL_UP_TO:
             limit = RECENT_WHEN_MORE
     data = collect_work_items(repo, limit=limit, hide_transferred=False)
+    cfg = load_config(repo)
+    main_branches = {cfg.default_branch or detect_default_branch(repo), data.get("base_branch")}
     rows: list[dict[str, Any]] = []
     for item in data["items"]:
+        if item["branch"] in main_branches:  # nothing to hand over: it is where work is handed over to
+            continue
         if item["git"].get("long_lived") or item["git"].get("merged"):
             continue
         if not (item.get("task_file") or item.get("report") or item.get("worktree_path")):

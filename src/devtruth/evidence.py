@@ -274,8 +274,8 @@ def build_evidence(
         if files and not claimed:
             fact(f"The report lists no file with a full path ({len(files)} were changed), "
                  "so it cannot be checked whether it covers the changes.")
-        elif files and cross:
-            fact(f"The report does not mention {cross['unreported_count']} of {len(files)} changed files.")
+        elif cross and cross["files_compared"]:
+            fact(f"The report does not mention {cross['unreported_count']} of {cross['files_compared']} changed files.")
     else:
         fact("There is no report for this branch in agent_reports/.")
 
