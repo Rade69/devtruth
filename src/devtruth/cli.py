@@ -534,7 +534,9 @@ def build_parser() -> argparse.ArgumentParser:
         "gate", help="Pre-transfer gate for a task key or branch: READY / TRANSFERRED / PARTIALLY_TRANSFERRED / READY_WITH_NOTES / NOT_READY."
     )
     p_gate.add_argument("target", nargs="?", default=None, help="Task key (e.g. T-547) or local branch name.")
-    p_gate.add_argument("--all", action="store_true", help="Check all active task/report branches in one table.")
+    p_gate.add_argument("--all", action="store_true", help="Check all active branches (with a task, report or worktree) in one table.")
+    p_gate.add_argument("--limit", type=int, default=None,
+                        help="With --all, check the N most recent branches (default: all up to 60, otherwise 30).")
     p_gate.add_argument("--include-transferred", action="store_true", help="With --all, also list TRANSFERRED branches.")
     p_gate.add_argument("--repo", default=".", help="Path to the Git repository (default: .)")
     p_gate.add_argument("--json", action="store_true", help="Print strict JSON.")
@@ -709,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
         from devtruth.gate import evaluate_gate, evaluate_gate_all
 
         if args.all:
-            payload = evaluate_gate_all(repo, include_transferred=args.include_transferred)
+            payload = evaluate_gate_all(repo, include_transferred=args.include_transferred, limit=args.limit)
             if args.json:
                 print(json.dumps(payload, indent=2, ensure_ascii=False))
                 return int(payload["worst_exit_code"])

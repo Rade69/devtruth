@@ -429,15 +429,24 @@ def evaluate_gate(repo_path: Path, target: str) -> dict[str, Any]:
     return _evaluate_item(repo, target, data["items"][0], data.get("base_branch"))
 
 
-def evaluate_gate_all(repo_path: Path, include_transferred: bool = False, limit: int = 30) -> dict[str, Any]:
-    """Run gate across all active task/report branches and return a summary table payload."""
+# A few dozen branches are all checked; a repository with hundreds would take many minutes, so only the newest are.
+CHECK_ALL_UP_TO = 60
+RECENT_WHEN_MORE = 30
+
+
+def evaluate_gate_all(repo_path: Path, include_transferred: bool = False, limit: int | None = None) -> dict[str, Any]:
+    """Run gate across all active branches (with a task, a report or a worktree) and return a summary table payload."""
     repo = repo_path.resolve()
+    if limit is None:
+        ok, out, _ = run_git(repo, ["for-each-ref", "--format=%(refname)", "refs/heads"])
+        if ok and len(out.splitlines()) > CHECK_ALL_UP_TO:
+            limit = RECENT_WHEN_MORE
     data = collect_work_items(repo, limit=limit, hide_transferred=False)
     rows: list[dict[str, Any]] = []
     for item in data["items"]:
         if item["git"].get("long_lived") or item["git"].get("merged"):
             continue
-        if not (item.get("task_file") or item.get("report")):
+        if not (item.get("task_file") or item.get("report") or item.get("worktree_path")):
             continue
         if not include_transferred and item.get("state") == "TRANSFERRED":
             continue

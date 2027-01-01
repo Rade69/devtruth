@@ -895,7 +895,7 @@ def load_ignore_patterns(repo_path: Path) -> list[str]:
 
 def collect_work_items(
     repo_path: Path,
-    limit: int = 12,
+    limit: int | None = 12,
     branches: list[str] | None = None,
     ignore: list[str] | None = None,
     hide_transferred: bool | None = None,
@@ -912,7 +912,7 @@ def collect_work_items(
     default_branch = cfg.default_branch or detect_default_branch(resolved)
     base_branch = cfg.base_branch or default_branch
     patterns = load_ignore_patterns(resolved) if ignore is None else ignore
-    fetch_limit = None if branches else limit + (10 if patterns else 0)
+    fetch_limit = None if branches or limit is None else limit + (10 if patterns else 0)
     only = set(branches) if branches else None
     wt_info = list_worktrees(resolved, base_branch, limit=fetch_limit, only=only)
     br_info = list_local_branches(resolved, base_branch, limit=fetch_limit, only=only)
