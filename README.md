@@ -154,7 +154,7 @@ All commands accept `--repo <path>` (default: the current folder).
 |---|---|
 | `default_branch` | branch that work is integrated into (default: detected from Git) |
 | `base_branch` | integration base branch used for "above base", conflict checks and cherry-pick transfer detection (default: `default_branch`) |
-| `task_globs`, `report_globs` | where the task files and the agents' reports are (`[]` = do not use) |
+| `task_globs`, `report_globs` | where the task files and the agents' reports are (`[]` = do not use). By default tasks are `docs/agent-tasks/*.md` and `agent_reports/*task-contract.md` |
 | `task_key_pattern` | regex for a task key in a file name/title (e.g. `T-433`, `V1-05A`) |
 | `require_work_status` | require `work_status` in the report front matter |
 | `rule_files`, `rule_sections` | files with project rules (e.g. `AGENTS.md`) and a regex of headings that go into the evidence packet |

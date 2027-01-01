@@ -97,7 +97,7 @@ def branch_hint_re(words: list[str]) -> re.Pattern[str]:
 class ProjectConfig:
     default_branch: str | None = None
     base_branch: str | None = None
-    task_globs: list[str] = field(default_factory=lambda: ["docs/agent-tasks/*.md"])
+    task_globs: list[str] = field(default_factory=lambda: ["docs/agent-tasks/*.md", "agent_reports/*task-contract.md"])
     report_globs: list[str] = field(default_factory=lambda: ["agent_reports/**/*.md"])
     task_key_pattern: str = DEFAULT_KEY_PATTERN
     pr_draft_prefix: str | None = "PR-"
