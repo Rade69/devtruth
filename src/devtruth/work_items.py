@@ -16,7 +16,7 @@ import fnmatch
 import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from devtruth.git_truth import (
     TransferCache,
@@ -128,7 +128,7 @@ def _glob_files(repo_path: Path, patterns: list[str]) -> dict[Path, float]:
     return found
 
 
-def _scan_task_files(repo_path: Path, cfg: ProjectConfig, limit: int = 80,
+def _scan_task_files(repo_path: Path, cfg: ProjectConfig, limit: int | None = None,
                      only: set[str] | None = None) -> list[dict[str, Any]]:
     """Read the newer task files according to `task_globs`."""
     key_re = cfg.key_re
@@ -227,7 +227,33 @@ def _extract_review_findings(text: str, pattern: re.Pattern[str]) -> dict[str, A
     return {"text": m.group(0).strip()}
 
 
-def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80,
+class _Report(dict):
+    """A report whose costly claims are parsed when first asked for: most reports belong to no listed branch."""
+
+    def __init__(self, values: dict[str, Any], lazy: dict[str, Callable[[], Any]]) -> None:
+        super().__init__(values)
+        self._lazy = lazy
+
+    def __missing__(self, key: str) -> Any:
+        value = self[key] = self._lazy[key]()
+        return value
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self[key] if key in self or key in self._lazy else default
+
+
+def _claim_readers(text: str, rel: str, repo_path: Path, cfg: ProjectConfig,
+                   findings_re: re.Pattern[str] | None) -> dict[str, Callable[[], Any]]:
+    return {
+        "claimed_commits": lambda: extract_claimed_commits(text, repo_path),
+        "claimed_paths": lambda: extract_claimed_paths(text, self_rel_path=rel),
+        "claimed_folders": lambda: extract_claimed_folders(text),
+        "test_claims": lambda: extract_test_claims(text, cfg.test_claim_patterns),
+        "findings": lambda: _extract_review_findings(text, findings_re) if findings_re else None,
+    }
+
+
+def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int | None = None,
                   only: set[str] | None = None) -> list[dict[str, Any]]:
     """Read the newer Markdown reports according to `report_globs` (task files are excluded)."""
     key_re = cfg.key_re
@@ -273,10 +299,9 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80,
             or bool(review_word_re.search(p.stem))
             or bool(review_word_re.search(h1))
         )
-        findings = _extract_review_findings(text, findings_re) if is_review else None
 
         reports.append(
-            {
+            _Report({
                 "path": rel,
                 "name": p.stem.lower(),
                 "is_pr_draft": bool(cfg.pr_draft_prefix) and p.name.upper().startswith(cfg.pr_draft_prefix.upper()),
@@ -287,18 +312,13 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int = 80,
                 "agents": agents,
                 "report_type": fm.get("report_type") if isinstance(fm.get("report_type"), str) else None,
                 "is_review": is_review,
-                "findings": findings,
                 "model": fm.get("model") if isinstance(fm.get("model"), str) else None,
                 "work_status": _valid_work_status(fm.get("work_status")),
                 "work_status_raw": (
                     fm.get("work_status") if isinstance(fm.get("work_status"), str) else None
                 ),
-                "claimed_commits": extract_claimed_commits(text, repo_path),
-                "claimed_paths": extract_claimed_paths(text, self_rel_path=rel),
-                "claimed_folders": extract_claimed_folders(text),
-                "test_claims": extract_test_claims(text, cfg.test_claim_patterns),
                 "mtime": mtime,
-            }
+            }, _claim_readers(text, rel, repo_path, cfg, findings_re if is_review else None))
         )
     return reports
 
@@ -894,8 +914,8 @@ def collect_work_items(
     only = set(branches) if branches else None
     wt_info = list_worktrees(resolved, base_branch, limit=fetch_limit, only=only)
     br_info = list_local_branches(resolved, base_branch, limit=fetch_limit, only=only)
-    tasks = _scan_task_files(resolved, cfg, limit=400)
-    reports = _scan_reports(resolved, cfg, limit=400)
+    tasks = _scan_task_files(resolved, cfg)
+    reports = _scan_reports(resolved, cfg)
 
     # Index the worktrees by branch
     wt_by_branch: dict[str, dict[str, Any]] = {}
@@ -937,7 +957,9 @@ def collect_work_items(
             return tasks, reports
         merged_docs = []
         for scan, shared in ((_scan_task_files, tasks), (_scan_reports, reports)):
-            found = [{**d, "root": str(wt_path)} for d in scan(wt_path, cfg, limit=400, only=own)]
+            found = scan(wt_path, cfg, only=own)
+            for d in found:
+                d["root"] = str(wt_path)  # in place: a copy would lose the deferred claims
             paths = {d["path"] for d in found}
             merged_docs.append(found + [d for d in shared if d["path"] not in paths])
         return merged_docs[0], merged_docs[1]
@@ -1383,7 +1405,7 @@ def resolve_branch_target(repo_path: Path, target: str) -> str:
 
     cfg = load_config(resolved)
     want_key = name.upper()
-    tasks = _scan_task_files(resolved, cfg, limit=400)
+    tasks = _scan_task_files(resolved, cfg)
     for t in tasks:
         if (t.get("task_key") or "").upper() == want_key and t.get("branch_hint"):
             bh = t["branch_hint"]
@@ -1407,7 +1429,7 @@ def resolve_branch_target(repo_path: Path, target: str) -> str:
                     if len(slug) >= 4 and slug in t["name"]:
                         return b
 
-    reports = _scan_reports(resolved, cfg, limit=400)
+    reports = _scan_reports(resolved, cfg)
     for r in reports:
         if want_key in (r.get("task_keys") or []) and r.get("branch_hint"):
             bh = r["branch_hint"]
