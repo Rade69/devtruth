@@ -36,7 +36,9 @@ from devtruth.report_audit import (
     extract_claimed_commits,
     extract_claimed_folders,
     extract_claimed_paths,
+    is_review_report,
     path_covered_by_folders,
+    review_name_re,
 )
 from devtruth.prove import head_outcome, read_proof
 from devtruth.test_evidence import _RENAME_BRACES_RE, changed_test_files, collect_test_evidence, extract_test_claims, judge_test_claims
@@ -257,8 +259,7 @@ def _scan_reports(repo_path: Path, cfg: ProjectConfig, limit: int | None = None,
                   only: set[str] | None = None) -> list[dict[str, Any]]:
     """Read the newer Markdown reports according to `report_globs` (task files are excluded)."""
     key_re = cfg.key_re
-    review_alt = "|".join(re.escape(w) for w in cfg.review_words) or "review"
-    review_word_re = re.compile(rf"(?:^|[-_ ])(?:{review_alt})(?:[-_ .]|$)", re.IGNORECASE)
+    review_word_re = review_name_re(cfg)
     findings_re = re.compile(cfg.review_findings_pattern, re.IGNORECASE)
     task_paths = set(_glob_files(repo_path, cfg.task_globs))
     files = [(m, p) for p, m in _glob_files(repo_path, cfg.report_globs).items()
@@ -436,6 +437,7 @@ def _cross_check_report_on_branch(
     dirty_files: list[str],
     task_file: str | None = None,
     ignore_globs: list[str] | None = None,
+    is_review: Callable[[str], bool] = lambda path: False,
 ) -> dict[str, Any]:
     """Check the commits and files from a report against a SPECIFIC branch (not the main checkout)."""
     commits_checked: list[dict[str, Any]] = []
@@ -491,7 +493,7 @@ def _cross_check_report_on_branch(
     # but always show the exact number of files really changed on the branch.
     raw_unreported = sorted(actual_set - matched_actual) if report["claimed_paths"] else []
     ig_pats = ignore_globs or []
-    unreported = [p for p in raw_unreported if not matches_any_glob(p, ig_pats)]
+    unreported = [p for p in raw_unreported if not (matches_any_glob(p, ig_pats) or is_review(p))]
     unreported_ignored = len(raw_unreported) - len(unreported)
 
     missing_commits = [c for c in commits_checked if not c["exists"]]
@@ -1068,6 +1070,7 @@ def collect_work_items(
                 dirty_files,
                 task_file=task["path"] if task else None,
                 ignore_globs=cfg.report_ignore_globs,
+                is_review=lambda p: is_review_report(resolved, cfg, branch_name, wt_path if wt else None, p),
             )
             if impl_report
             else None

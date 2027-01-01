@@ -339,6 +339,28 @@ def _resolve_repo_relative(repo_path: Path, path_str: str) -> str | None:
     return None
 
 
+def review_name_re(cfg: ProjectConfig) -> re.Pattern[str]:
+    words = "|".join(re.escape(w) for w in cfg.review_words) or "review"
+    return re.compile(rf"(?:^|[-_ ])(?:{words})(?:[-_ .]|$)", re.IGNORECASE)
+
+
+def is_review_report(repo_path: Path, cfg: ProjectConfig, branch: str | None, wt_path: Path | None, rel: str) -> bool:
+    """A reviewer's report among the agent reports: it is not a change the implementer has to mention."""
+    globs = [g for pat in cfg.report_globs for g in (pat, pat.replace("**/", ""))]
+    if not matches_any_glob(rel, globs):
+        return False
+    if review_name_re(cfg).search(Path(rel).stem):
+        return True
+    try:
+        text = ((wt_path or repo_path) / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        ok, text, _ = run_git(repo_path, ["show", f"{branch}:{rel}"]) if branch else (False, "", "")
+        if not ok:
+            return False
+    head = text[:800]
+    return bool(head.startswith("---") and re.search(r"^report_type:\s*[\"']?review\b", head, re.MULTILINE))
+
+
 def _file_exists_for_branch(repo_path: Path, target_branch: str | None, wt_path: Path | None, path_str: str) -> bool:
     if wt_path is not None and (wt_path / path_str).exists():
         return True
@@ -511,8 +533,11 @@ def audit_report(
             matched_actual.add(p)
 
     raw_unreported = sorted(actual_touched - matched_actual)
-    unreported_ignored = [p for p in raw_unreported if matches_any_glob(p, cfg.report_ignore_globs)]
-    unreported_changes = [p for p in raw_unreported if not matches_any_glob(p, cfg.report_ignore_globs)]
+    unreported_ignored = [
+        p for p in raw_unreported
+        if matches_any_glob(p, cfg.report_ignore_globs) or is_review_report(repo, cfg, target_branch, wt_path, p)
+    ]
+    unreported_changes = [p for p in raw_unreported if p not in unreported_ignored]
 
     # Deterministic verdict
     if not claimed_commits and not claimed_paths:

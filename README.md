@@ -159,7 +159,7 @@ All commands accept `--repo <path>` (default: the current folder).
 | `require_work_status` | require `work_status` in the report front matter |
 | `rule_files`, `rule_sections` | files with project rules (e.g. `AGENTS.md`) and a regex of headings that go into the evidence packet |
 | `risk_files_threshold`, `risk_paths`, `risk_exclude` | file-count threshold, sensitive paths (fnmatch), and excluded paths that never trigger risk |
-| `report_ignore_globs` | globs excluded from the "report does not mention N of M files" warning (default: `[]`) |
+| `report_ignore_globs` | globs excluded from the "report does not mention N of M files" warning (default: `[]`). Reviewers' reports are always excluded |
 | `diff_rules` | list of `{id, pattern, paths?, target?, severity: info\|warn\|block, message}` checked on added diff lines / paths |
 | `known_failures` | list of test names or glob patterns treated as known baseline failures (shown, not hidden; only new failures cause `FRESH_FAIL`) |
 | `hide_transferred` | hide `TRANSFERRED` cards in `brief` by default (default: `false`; also `--hide-transferred`) |
