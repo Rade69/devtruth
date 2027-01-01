@@ -565,12 +565,16 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command is None:  # `devtruth` without a command: open the web page for the project you are in
         args = build_parser().parse_args(["ui"])
-    repo = Path(args.repo).resolve()
+    repo = given = Path(args.repo).resolve()
     if args.command != "models":  # an empty overview of an ordinary folder would read as "all is well"
         ok, _, _ = run_git(repo, ["rev-parse", "--git-dir"])
         if not ok:
             print(f"ERROR: {repo} is not a Git repository (use --repo, or run inside a project).", file=sys.stderr)
             return 2
+        # from a subfolder the project's config, reports and test traces are at its root
+        ok, top, _ = run_git(repo, ["rev-parse", "--show-toplevel"], exact_names=True)
+        if ok and top.strip():
+            repo = Path(top.removesuffix("\n"))
 
     if args.command == "brief":
         hide = True if args.hide_transferred else None
@@ -734,7 +738,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "check-report":
-        result = audit_report(repo, Path(args.report), base_ref=args.base, branch=args.branch)
+        report = Path(args.report)
+        if not (repo / report).is_file() and (given / report).is_file():
+            report = given / report
+        result = audit_report(repo, report, base_ref=args.base, branch=args.branch)
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         else:
@@ -748,7 +755,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if result.get("verdict") != "CLAIM_MISMATCH" else 1
 
     if args.command == "verify":
-        stamp = run_verify_and_stamp(repo, command=args.cmd, timeout=args.timeout)
+        stamp = run_verify_and_stamp(repo, command=args.cmd, timeout=args.timeout, cwd=given)
         if args.json:
             print(json.dumps(stamp, indent=2, ensure_ascii=False))
         else:

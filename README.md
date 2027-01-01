@@ -40,6 +40,7 @@ Changed `src/login.py` and `tests/test_login.py`.
 ```
 
 - Name the branch and the commits that did the work.
+- Commands work from any folder of the project; `verify` runs your command in the folder you are in.
 - Give every file with its folder; a file in the project root is written `./README.md`.
 
 Then run, inside the project:

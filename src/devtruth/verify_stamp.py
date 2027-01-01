@@ -42,6 +42,7 @@ def run_verify_and_stamp(
     repo_path: Path,
     command: str,
     timeout: int = 600,
+    cwd: Path | None = None,
 ) -> dict[str, Any]:
     """Run the verification command and record a deterministic stamp for the current code state."""
     resolved = repo_path.resolve()
@@ -52,7 +53,7 @@ def run_verify_and_stamp(
     try:
         proc = subprocess.run(
             command,
-            cwd=str(resolved),
+            cwd=str(cwd or resolved),
             shell=True,
             capture_output=True,
             text=True,

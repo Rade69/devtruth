@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import subprocess
 import tempfile
 import unittest
@@ -70,6 +71,24 @@ class FirstRunTests(unittest.TestCase):
         _run("init", "--write", "--repo", str(repo))
         cfg = load_config(repo)
         self.assertEqual(cfg.report_globs, ProjectConfig().report_globs)
+
+    def test_subfolder_means_the_whole_project(self) -> None:
+        repo = self._repo()
+        sub = repo / "src"
+        sub.mkdir()
+        (repo / "agent_reports").mkdir()
+        (repo / "agent_reports" / "x.md").write_text("# x\nChanged `./a.py`.\n")
+        self.assertEqual(_run("init", "--write", "--repo", str(sub))[0], 0)
+        self.assertTrue((repo / ".devtruth" / "config.json").is_file())
+        self.assertFalse((sub / ".devtruth").exists())
+        for path in ("agent_reports/x.md", "../agent_reports/x.md"):  # from the root or from where you stand
+            with self.subTest(path=path):
+                self.assertIn("VERDICT", _run("check-report", path, "--repo", str(sub))[1])
+        # the test command still runs in the folder it was asked for
+        (sub / "here.txt").write_text("1\n")
+        code, out = _run("verify", "--cmd", "test -f here.txt", "--repo", str(sub), "--json")
+        stamp = json.loads(out)
+        self.assertEqual((code, stamp["passed"], stamp["repo_path"]), (0, True, str(repo.resolve())))
 
 
 if __name__ == "__main__":
