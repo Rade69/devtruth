@@ -877,7 +877,7 @@ class DevTruthTests(unittest.TestCase):
             # Independent review by pi-3 citing ONLY the cherry-picked commit hash + findings
             (repo / "agent_reports" / "T-50-independent-review.md").write_text(
                 f"---\nagent: pi-3\nreport_type: review\n---\n# Independent review\n"
-                f"Reviewed `{picked_sha}`.\nFindings: 0 KRITIČNO, 5 VAŽNO, 4 SITNO.\n"
+                f"Reviewed `{picked_sha}`.\nFindings: 0 KRITIČNO, 5 VAŽNO, 4 SITNO.\n", encoding="utf-8"
             )
 
             item = collect_work_items(repo, branches=["feat/lib"])["items"][0]
@@ -1527,7 +1527,7 @@ class DevTruthTests(unittest.TestCase):
             rep.write_text(
                 f"# Report\nBranch `feat/ro`. Commit `{sha}` changed `src/new.py`.\n"
                 "Pročitano: `docs/guide.md`. Ignorisan: `lang/bs.json`.\n\n"
-                "## Provjere\n- `pest-lock.sh tests/Feature/Central/TranslationsTest.php` -> exit 0\n"
+                "## Provjere\n- `pest-lock.sh tests/Feature/Central/TranslationsTest.php` -> exit 0\n", encoding="utf-8"
             )
             audit = audit_report(repo, rep)
             self.assertEqual(audit["verdict"], "VERIFIED")
