@@ -450,6 +450,8 @@ def evaluate_gate_all(repo_path: Path, include_transferred: bool = False, limit:
         "repo_path": str(repo),
         "base_branch": data.get("base_branch"),
         "include_transferred": include_transferred,
+        "branches_checked": data["branches_checked"],
+        "branches_total": data["branches_total"],
         "rows": rows,
         "worst_exit_code": worst,
     }

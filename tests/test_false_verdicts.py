@@ -13,9 +13,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from devtruth.cli import main
+from devtruth.cli import _print_gate_all, main
 from devtruth.gate import evaluate_gate, evaluate_gate_all
 from devtruth.prove import prove
+from devtruth.test_evidence import extract_test_claims
 from devtruth.work_items import collect_work_items
 
 BRANCH = "feature/thing"
@@ -277,6 +278,34 @@ class FalseVerdictTests(unittest.TestCase):
         self.write("lang/en.json", '{\n"mine": "1",\n"b": "2"\n}')
         self.commit("Drop key")
         self.assertEqual([f["keys"] for f in self.item()["owned_key_findings"]], [["a"]])
+
+    # Claims and coverage of the overview ----------------------------------------------------
+
+    def test_no_failures_is_part_of_the_claim_and_not_a_negation(self) -> None:
+        for text, expected in (
+            ("All tests pass, no failures.", True),
+            ("All tests passed with no new errors", True),
+            ("Tests pass, no regressions", True),
+            ("No tests pass", False),
+            ("Not all tests pass, no errors in the log", False),
+            ("Tests never passed", False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(extract_test_claims(text)["claims_pass"], expected)
+
+    def test_gate_all_says_how_many_branches_it_did_not_check(self) -> None:
+        self.start()
+        for name in ("b1", "b2", "local-x"):
+            self.git("branch", name)
+        self.write(".devtruth/ignore", "local-*\n")
+        payload = evaluate_gate_all(self.repo, limit=2)
+        self.assertEqual((payload["branches_checked"], payload["branches_total"]), (2, 3))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            _print_gate_all(payload)
+        self.assertIn("2 most recent of 3 branches", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            _print_gate_all(evaluate_gate_all(self.repo))
+        self.assertNotIn("most recent of", out.getvalue())
 
 
 if __name__ == "__main__":

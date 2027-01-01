@@ -373,6 +373,10 @@ _PASS_CLAIM_RES = [
 ]
 _COUNT_RE = re.compile(r"\b(\d+)\s+(?:tests?\s+)?pass(?:ed|ing)\b", re.IGNORECASE)
 _FAIL_COUNT_RE = re.compile(r"\b(\d+)\s+(?:tests?\s+)?fail(?:ed|ing|ures?)\b", re.IGNORECASE)
+# "no failures" confirms a claim, so it must not be read as a negation of it.
+_NO_PROBLEMS_RE = re.compile(
+    r"\bno\s+(?:\w+\s+)?(?:fail(?:ures?|ed|ing)|errors?|regressions?|warnings?|issues?|problems?|skip(?:s|ped))\b",
+    re.IGNORECASE)
 
 
 def extract_test_claims(text: str, extra_patterns: list[str] | None = None) -> dict[str, Any]:
@@ -381,7 +385,8 @@ def extract_test_claims(text: str, extra_patterns: list[str] | None = None) -> d
     # Ignore negations on the same line, e.g. "tests did not pass" / "not all tests pass".
     pass_lines = []
     for line in text.splitlines():
-        if any(p.search(line) for p in patterns) and not re.search(r"\b(not|n't|never|no)\b", line, re.IGNORECASE):
+        negated = re.search(r"\b(not|n't|never|no)\b", _NO_PROBLEMS_RE.sub(" ", line), re.IGNORECASE)
+        if any(p.search(line) for p in patterns) and not negated:
             pass_lines.append(line.strip()[:160])
     counts = [int(m.group(1)) for m in _COUNT_RE.finditer(text)]
     failed_counts = [int(m.group(1)) for m in _FAIL_COUNT_RE.finditer(text)]

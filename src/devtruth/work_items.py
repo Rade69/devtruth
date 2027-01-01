@@ -898,6 +898,7 @@ def collect_work_items(
     if branches:
         wanted = set(branches)
         branch_rows = [b for b in br_info["items"] if b["name"] in wanted]
+        branches_total = len(branch_rows)
     else:
         all_rows = [
             b
@@ -906,6 +907,11 @@ def collect_work_items(
         ]
         branch_rows = [b for b in all_rows if not b["is_default"] and b["name"] != default_branch] or all_rows
         branch_rows = branch_rows[:limit]
+        ok_all, all_out, _ = run_git(resolved, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        branches_total = max(len(branch_rows), sum(
+            1 for name in (all_out.splitlines() if ok_all else [])
+            if name not in (default_branch, base_branch) and not any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
+        ))
 
     # Indexing for matching: tasks and reports
     def _find_task(branch_name: str) -> dict[str, Any] | None:
@@ -1314,6 +1320,8 @@ def collect_work_items(
         "repo_path": str(resolved),
         "default_branch": default_branch,
         "base_branch": base_branch,
+        "branches_checked": len(items),
+        "branches_total": branches_total,
         "items": shown_items,
         "summary": summary,
         "counts": {

@@ -104,7 +104,7 @@ only as good as the tests: it shows these tests, in this environment, not that t
 | `devtruth brief` | the same overview in the terminal (`--json`, `--hide-transferred`) |
 | `devtruth status` | state of the repo, worktrees, branches and conflicts |
 | `devtruth check-report <file>` | check one Markdown report against its branch in Git (`--branch`, `--base`, `--exit-code`; recognizes cherry-picked commits) |
-| `devtruth gate <T-NN\|branch>` | pre-transfer gate (`READY` / `TRANSFERRED` / `PARTIALLY_TRANSFERRED` / `READY_WITH_NOTES` / `NOT_READY`, exit `0`/`1`/`2`, `--all`, `--include-transferred`, `--json`) |
+| `devtruth gate <T-NN\|branch>` | pre-transfer gate (`READY` / `TRANSFERRED` / `PARTIALLY_TRANSFERRED` / `READY_WITH_NOTES` / `NOT_READY`, exit `0`/`1`/`2`, `--all` (up to 30 most recent branches; it says so when there are more), `--include-transferred`, `--json`) |
 | `devtruth review-brief <T-NN\|branch>` | plain-text briefing packet for an independent reviewer (no model) |
 | `devtruth evidence <branch>` | evidence packet for a branch (plain text: facts + task + report) |
 | `devtruth summarize <branch> --model claude` | summary via the chosen model + mechanical check |

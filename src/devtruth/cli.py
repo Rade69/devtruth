@@ -318,8 +318,12 @@ def _print_gate(gate: dict[str, Any]) -> int:
 
 def _print_gate_all(payload: dict[str, Any]) -> int:
     rows = payload["rows"]
+    checked, total = payload["branches_checked"], payload["branches_total"]
+    limit_note = f"Checked only the {checked} most recent of {total} branches." if checked < total else ""
     if not rows:
         print("No active task branches found.")
+        if limit_note:
+            print(_c(limit_note, "33"))
         return 0
     v_color = {
         "READY": "32",
@@ -332,6 +336,8 @@ def _print_gate_all(payload: dict[str, Any]) -> int:
     for r in rows:
         v = _c(f"{r['verdict']:<22}", v_color.get(r["verdict"], "0"))
         print(f"{r['task_key']:<8} {r['branch']:<36} {v} {r['primary_reason']}")
+    if limit_note:
+        print(_c(f"\n{limit_note}", "33"))
     return int(payload["worst_exit_code"])
 
 
