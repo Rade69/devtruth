@@ -1,8 +1,9 @@
-"""Per-project configuration (`<repo>/.devtruth/config.json`) and convention detection (`init`).
+"""Per-project configuration (`.devtruth/config.json`) and convention detection (`init`).
 
 Everything is optional: without a file the defaults apply (matching the most common convention),
 and `devtruth init` looks at the repo and proposes values that actually fit the project.
-The path can be overridden with the `DEVTRUTH_CONFIG` variable (handy for trying things without touching the repo).
+Lookup order: `DEVTRUTH_CONFIG`, then `<repo>/.devtruth/config.json`, then the main worktree's
+`.devtruth/config.json` (only the configuration is inherited; traces and verify stamps stay per worktree).
 """
 
 from __future__ import annotations
@@ -132,6 +133,7 @@ class ProjectConfig:
     branch_hint_words: list[str] = field(default_factory=lambda: ["Branch"])
     review_words: list[str] = field(default_factory=lambda: ["review"])
     source: str = "default"
+    inherited_from: str | None = None
 
     @property
     def key_re(self) -> re.Pattern[str]:
@@ -144,17 +146,68 @@ class ProjectConfig:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d.pop("source", None)
+        d.pop("inherited_from", None)
         return d
 
 
-def _config_path(repo: Path) -> Path:
+def find_main_worktree(repo: Path) -> Path | None:
+    """Return the main worktree directory for `repo` (via Git), or None if unavailable or bare."""
+    from devtruth.git_truth import run_git
+
+    ok, out, _ = run_git(repo, ["worktree", "list", "--porcelain"], exact_names=True)
+    if not ok or not out:
+        return None
+    wt_path: Path | None = None
+    is_bare = False
+    for line in out.splitlines():
+        if not line.strip():
+            if wt_path is not None:
+                return None if is_bare else wt_path
+            wt_path = None
+            is_bare = False
+            continue
+        if line.startswith("worktree "):
+            wt_path = Path(line.removeprefix("worktree ").removesuffix("\n"))
+        elif line == "bare":
+            is_bare = True
+    if wt_path is not None:
+        return None if is_bare else wt_path
+    return None
+
+
+def _resolve_config(repo: Path) -> tuple[Path | None, Path | None]:
+    """Return (config_path, inherited_main_worktree)."""
     env = os.environ.get("DEVTRUTH_CONFIG")
-    return Path(env) if env else repo / ".devtruth" / "config.json"
+    if env:
+        return Path(env), None
+    local = repo / ".devtruth" / "config.json"
+    if local.is_file():
+        return local, None
+    if not (repo / ".git").is_dir():
+        main_wt = find_main_worktree(repo)
+        if main_wt is not None:
+            try:
+                if main_wt.resolve() != repo.resolve():
+                    shared = main_wt / ".devtruth" / "config.json"
+                    if shared.is_file():
+                        return shared, main_wt
+            except OSError:
+                pass
+    return None, None
+
+
+def format_config_source(source: str | None) -> str:
+    """One-line description of which config file was loaded."""
+    if not source or source == "default":
+        return "Config: none (using defaults)"
+    return f"Config: {source}"
 
 
 def load_config(repo: Path) -> ProjectConfig:
     cfg = ProjectConfig()
-    path = _config_path(repo)
+    path, inherited_from = _resolve_config(repo)
+    if path is None:
+        return cfg
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except OSError:
@@ -222,6 +275,7 @@ def load_config(repo: Path) -> ProjectConfig:
     except re.error as exc:
         raise ValueError(f"{path}: invalid regex ({exc})") from exc
     cfg.source = str(path)
+    cfg.inherited_from = str(inherited_from) if inherited_from is not None else None
     return cfg
 
 

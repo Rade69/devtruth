@@ -78,7 +78,13 @@ def _primary_reason(verdict: str, checks: list[dict[str, Any]]) -> str:
     return "notes"
 
 
-def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: str | None) -> dict[str, Any]:
+def _evaluate_item(
+    repo: Path,
+    target: str,
+    item: dict[str, Any],
+    base_branch: str | None,
+    config_source: str = "default",
+) -> dict[str, Any]:
     branch = item["branch"]
     git = item["git"]
     transfer = item.get("transfer") or {}
@@ -105,6 +111,7 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
             checks.append(_line_endings_check(git))
         return {
             "repo_path": str(repo),
+            "config_source": config_source,
             "target": target,
             "task_key": item.get("task_key"),
             "title": item.get("title"),
@@ -141,6 +148,7 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
         }]
         return {
             "repo_path": str(repo),
+            "config_source": config_source,
             "target": target,
             "task_key": item.get("task_key"),
             "title": item.get("title"),
@@ -413,6 +421,7 @@ def _evaluate_item(repo: Path, target: str, item: dict[str, Any], base_branch: s
 
     return {
         "repo_path": str(repo),
+        "config_source": config_source,
         "target": target,
         "task_key": item.get("task_key"),
         "title": item.get("title"),
@@ -440,7 +449,13 @@ def evaluate_gate(repo_path: Path, target: str) -> dict[str, Any]:
     data = collect_work_items(repo, branches=[branch], ignore=[], hide_transferred=False)
     if not data["items"]:
         raise ValueError(f"Branch `{branch}` does not exist in {repo}.")
-    return _evaluate_item(repo, target, data["items"][0], data.get("base_branch"))
+    return _evaluate_item(
+        repo,
+        target,
+        data["items"][0],
+        data.get("base_branch"),
+        config_source=data.get("config_source", "default"),
+    )
 
 
 # A few dozen branches are all checked; a repository with hundreds would take many minutes, so only the newest are.
@@ -468,7 +483,13 @@ def evaluate_gate_all(repo_path: Path, include_transferred: bool = False, limit:
             continue
         if not include_transferred and item.get("state") == "TRANSFERRED":
             continue
-        g = _evaluate_item(repo, item.get("task_key") or item["branch"], item, data.get("base_branch"))
+        g = _evaluate_item(
+            repo,
+            item.get("task_key") or item["branch"],
+            item,
+            data.get("base_branch"),
+            config_source=cfg.source,
+        )
         rows.append({
             "task_key": g.get("task_key") or "—",
             "branch": g["branch"],
@@ -479,6 +500,7 @@ def evaluate_gate_all(repo_path: Path, include_transferred: bool = False, limit:
     worst = max((r["exit_code"] for r in rows), default=0)
     return {
         "repo_path": str(repo),
+        "config_source": cfg.source,
         "base_branch": data.get("base_branch"),
         "include_transferred": include_transferred,
         "branches_checked": data["branches_checked"],

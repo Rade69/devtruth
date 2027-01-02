@@ -13,7 +13,7 @@ from typing import Any
 
 import re
 
-from devtruth.config import ProjectConfig, load_config
+from devtruth.config import ProjectConfig, format_config_source, load_config
 from devtruth.git_truth import run_git
 from devtruth.report_audit import extract_claimed_paths
 from devtruth.work_items import collect_work_items
@@ -285,7 +285,7 @@ def build_evidence(
     report_text, report_cut = _read_text(Path((report or {}).get("root") or repo), report["path"] if report else None, max_report_chars)
 
     rules_text, rules_files = extract_rule_sections(repo, cfg)
-    out: list[str] = [f"# Evidence packet: {item['title']}", ""]
+    out: list[str] = [f"# Evidence packet: {item['title']}", format_config_source(cfg.source), ""]
     out += [RULES.format(language=cfg.summary_language), "## FACTS (measured, without trusting the agent)", *facts, ""]
     out += [f"State according to the tool's rules: {_STATE_TEXT.get(item['state'], item['state'])}.", ""]
     if commits_text:

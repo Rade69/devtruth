@@ -258,6 +258,7 @@ def prove(repo_path: Path, branch: str, cmd: str | None = None, timeout: int | N
     diff = compare_cases(cases["base"], cases["head"])
     proof = {
         "version": 1,
+        "config_source": cfg.source,
         "branch": branch,
         "head_sha": head,
         "base_sha": base,

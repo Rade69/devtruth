@@ -897,6 +897,25 @@ def load_ignore_patterns(repo_path: Path) -> list[str]:
     return patterns
 
 
+def _merge_with_main_docs(
+    scan: Callable[..., list[dict[str, Any]]],
+    resolved: Path,
+    main_wt: Path | None,
+    cfg: ProjectConfig,
+) -> list[dict[str, Any]]:
+    """Scan `resolved`, falling back to `main_wt` for relative paths the worktree does not have."""
+    found = scan(resolved, cfg)
+    if main_wt is None:
+        return found
+    seen = {d["path"] for d in found}
+    for d in scan(main_wt, cfg):
+        if d["path"] not in seen:
+            d["root"] = str(main_wt)  # in place: a copy would lose the deferred claims
+            found.append(d)
+            seen.add(d["path"])
+    return found
+
+
 def collect_work_items(
     repo_path: Path,
     limit: int | None = 12,
@@ -920,8 +939,9 @@ def collect_work_items(
     only = set(branches) if branches else None
     wt_info = list_worktrees(resolved, base_branch, limit=fetch_limit, only=only)
     br_info = list_local_branches(resolved, base_branch, limit=fetch_limit, only=only)
-    tasks = _scan_task_files(resolved, cfg)
-    reports = _scan_reports(resolved, cfg)
+    main_wt = Path(cfg.inherited_from) if cfg.inherited_from else None
+    tasks = _merge_with_main_docs(_scan_task_files, resolved, main_wt, cfg)
+    reports = _merge_with_main_docs(_scan_reports, resolved, main_wt, cfg)
 
     # Index the worktrees by branch
     wt_by_branch: dict[str, dict[str, Any]] = {}
@@ -1382,6 +1402,7 @@ def collect_work_items(
 
     return {
         "repo_path": str(resolved),
+        "config_source": cfg.source,
         "default_branch": default_branch,
         "base_branch": base_branch,
         "branches_checked": len(items),
@@ -1413,7 +1434,8 @@ def resolve_branch_target(repo_path: Path, target: str) -> str:
 
     cfg = load_config(resolved)
     want_key = name.upper()
-    tasks = _scan_task_files(resolved, cfg)
+    main_wt = Path(cfg.inherited_from) if cfg.inherited_from else None
+    tasks = _merge_with_main_docs(_scan_task_files, resolved, main_wt, cfg)
     for t in tasks:
         if (t.get("task_key") or "").upper() == want_key and t.get("branch_hint"):
             bh = t["branch_hint"]
@@ -1437,7 +1459,7 @@ def resolve_branch_target(repo_path: Path, target: str) -> str:
                     if len(slug) >= 4 and slug in t["name"]:
                         return b
 
-    reports = _scan_reports(resolved, cfg)
+    reports = _merge_with_main_docs(_scan_reports, resolved, main_wt, cfg)
     for r in reports:
         if want_key in (r.get("task_keys") or []) and r.get("branch_hint"):
             bh = r["branch_hint"]

@@ -232,7 +232,19 @@ and see changes to it.
 `.devtruth/ignore`: one `fnmatch` branch-name pattern per line; matching branches are not shown (e.g. long-lived `local-*`).
 Consider adding `.devtruth/` to your global ignore: `echo ".devtruth/" >> ~/.config/git/ignore`.
 
-An unknown field or an invalid regex is an error, not a silent fallback. `DEVTRUTH_CONFIG=/path/config.json` overrides the location.
+An unknown field or an invalid regex is an error, not a silent fallback.
+
+Config lookup order:
+
+1. `DEVTRUTH_CONFIG=/path/config.json` (when set, no fallback is attempted);
+2. `<repo>/.devtruth/config.json` (a linked worktree's own file always wins);
+3. the main worktree's `.devtruth/config.json` (found through Git).
+
+When the configuration is inherited from the main worktree, task files and reports (`task_globs`, `report_globs`) that the
+worktree does not have are also looked up in the main worktree (the worktree's own version still wins). Test traces and
+verify stamps always stay per worktree (a trace from the main checkout never counts as proof for a linked worktree).
+Commands that load the config report which file was used (`Config: <path>` in text, `"config_source"` in `--json`), or
+`Config: none (using defaults)` / `"default"` when none was found.
 
 ## Models (summary)
 

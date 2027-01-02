@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from devtruth.config import format_config_source
 from devtruth.git_truth import (
     detect_default_branch,
     list_local_branches,
@@ -208,6 +209,7 @@ def _print_report_audit(result: dict[str, Any]) -> int:
     }.get(verdict, "0")
 
     print(_c(f"REPORT: {result['report_path']}", "1"))
+    print(format_config_source(result.get("config_source")))
     if result.get("branch"):
         print(f"Branch: {result['branch']} (from {result.get('branch_source', 'unknown')})")
     elif result.get("branch_source") == "unknown":
@@ -290,7 +292,8 @@ def _print_gate(gate: dict[str, Any]) -> int:
     }.get(gate["verdict"], "0")
     key = f"[{gate['task_key']}] " if gate.get("task_key") else ""
     print(_c(f"GATE: {key}{gate['branch']} @ {gate['head_sha']}", "1"))
-    print(f"VERDICT: {_c(gate['verdict'], v_color)}  (base: {gate.get('base_ref') or '—'})\n")
+    print(f"VERDICT: {_c(gate['verdict'], v_color)}  (base: {gate.get('base_ref') or '—'})")
+    print(f"{format_config_source(gate.get('config_source'))}\n")
     s_color = {"pass": "32", "warn": "33", "fail": "31"}
     s_label = {"pass": "[PASS]", "warn": "[WARN]", "fail": "[FAIL]"}
     for c in gate["checks"]:
@@ -325,6 +328,7 @@ def _print_gate_all(payload: dict[str, Any]) -> int:
     checked, total = payload["branches_checked"], payload["branches_total"]
     limit_note = f"Checked only the {checked} most recent of {total} branches." if checked < total else ""
     if not rows:
+        print(format_config_source(payload.get("config_source")))
         print("No active task branches found.")
         if limit_note:
             print(_c(limit_note, "33"))
@@ -336,6 +340,7 @@ def _print_gate_all(payload: dict[str, Any]) -> int:
         "READY_WITH_NOTES": "33",
         "NOT_READY": "31",
     }
+    print(format_config_source(payload.get("config_source")))
     print(_c(f"{'TASK':<8} {'BRANCH':<36} {'VERDICT':<22} REASON", "1"))
     for r in rows:
         v = _c(f"{r['verdict']:<22}", v_color.get(r["verdict"], "0"))
@@ -348,6 +353,7 @@ def _print_gate_all(payload: dict[str, Any]) -> int:
 def _print_brief(brief: dict[str, Any]) -> int:
     counts = brief["counts"]
     print(_c(f"DEVTRUTH OVERVIEW: {brief['repo_path']}", "1"))
+    print(f"  {format_config_source(brief.get('config_source'))}")
     print(
         f"  Active items: {counts['total']}  |  "
         f"{_c(str(counts['needs_attention']) + ' need attention', '31')}  |  "
@@ -650,6 +656,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"PROOF for {proof['branch']}: base {proof['base_sha'][:8]} ({proof['base']['tests']} tests, "
                   f"{proof['base']['failed']} failed, {proof['base']['seconds']}s) -> head {proof['head_sha'][:8]} "
                   f"({proof['head']['tests']} tests, {proof['head']['failed']} failed, {proof['head']['seconds']}s)")
+            print(f"  {format_config_source(proof.get('config_source'))}")
             print(f"  fixed (failed at base, pass now): {c['fixed']}   broken (passed at base, fail now): {c['broken']}")
             print(f"  still failing: {c['still_failing']}   new passing: {c['new_passing']}   new failing: {c['new_failing']}   removed: {c['removed']}")
             for key in ("fixed", "broken", "still_failing", "new_failing"):
@@ -681,9 +688,12 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             if args.dry_run:
+                from devtruth.config import load_config
+
+                cfg = load_config(repo)
                 _, argv = resolve_model(repo, args.model)
                 package = build_evidence(repo, args.branch)
-                print(f"Command: {' '.join(argv)}\nPacket: {len(package)} characters, goes to stdin (nothing is sent in a dry run).")
+                print(f"{format_config_source(cfg.source)}\nCommand: {' '.join(argv)}\nPacket: {len(package)} characters, goes to stdin (nothing is sent in a dry run).")
                 return 0
             result = summarize(repo, args.branch, args.model, timeout=args.timeout)
         except (ValueError, RuntimeError) as exc:
@@ -692,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         else:
+            print(format_config_source(result.get("config_source")))
             print(result["summary"])
             print("\n--- SUMMARY CHECK (mechanical, devtruth) ---")
             if result["problems"]:

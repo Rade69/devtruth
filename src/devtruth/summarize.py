@@ -160,12 +160,15 @@ def validate_summary(summary: str, package: str) -> list[str]:
 
 
 def summarize(repo_path: Path, branch: str, spec: str, timeout: int = 240) -> dict[str, Any]:
+    from devtruth.config import load_config
     from devtruth.evidence import build_evidence
 
+    cfg = load_config(repo_path)
     model, argv = resolve_model(repo_path, spec)
     package = build_evidence(repo_path, branch)
     summary = call_model(argv, package, timeout=timeout)
     return {
+        "config_source": cfg.source,
         "branch": branch,
         "model": spec,
         "summary": summary,

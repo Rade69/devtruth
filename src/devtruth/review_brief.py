@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from devtruth.config import load_config
+from devtruth.config import format_config_source
 from devtruth.gate import evaluate_gate
 from devtruth.git_truth import run_git
 from devtruth.report_audit import audit_report
@@ -109,6 +109,7 @@ def build_review_brief(repo_path: Path, target: str) -> str:
     lines.append(f"Branch:   {branch} @ {item['head_sha']}")
     lines.append(f"Base:     {base_ref or '—'}")
     lines.append(f"Worktree: {item.get('worktree_path') or '—'}  (dirty: {git.get('dirty_count', 0)})")
+    lines.append(format_config_source(data.get("config_source")))
     if git.get("eol_only_count"):
         lines.append(f"Line endings only: {git['eol_only_count']} file(s), not counted as dirty")
     merge_out = (git.get("merge_vs_default") or {}).get("outcome") or "—"

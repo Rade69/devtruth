@@ -592,6 +592,7 @@ def audit_report(
     return {
         "ok": True,
         "repo_path": str(repo),
+        "config_source": cfg.source,
         "report_path": self_rel or str(report),
         "branch": target_branch,
         "branch_source": branch_source,
