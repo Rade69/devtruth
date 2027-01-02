@@ -43,14 +43,18 @@ HTML_PAGE = """<!doctype html>
     header h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .muted { color: var(--muted); font-size: 13px; }
-    main { max-width: 1180px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 18px; }
+    main { max-width: 1180px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 18px;
+           grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
     .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
     .card, .panel {
       background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px;
     }
     .card .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
     .card .value { font-size: 24px; font-weight: 700; margin-top: 4px; }
-    .panel h2 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+    .panel h2 { margin: 0 0 12px; font-size: 15px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+                justify-content: space-between; }
+    #branchesBox { overflow-x: auto; }  /* a wide table scrolls by itself, not the whole page */
+    #branchesBox table { overflow-wrap: normal; }
     button, select, input {
       background: #0d1117; color: var(--text); border: 1px solid var(--border);
       border-radius: 6px; padding: 7px 12px; font-size: 13px;
@@ -102,7 +106,7 @@ HTML_PAGE = """<!doctype html>
       background: rgba(88,166,255,.08); border: 1px solid rgba(88,166,255,.25);
       border-radius: 6px; padding: 8px 10px; font-size: 13px; color: var(--text);
     }
-    .meta-grid { display: grid; grid-template-columns: 115px 1fr; gap: 5px 12px; font-size: 13px; }
+    .meta-grid { display: grid; grid-template-columns: 115px minmax(0, 1fr); gap: 5px 12px; font-size: 13px; }
     .meta-k { color: var(--muted); font-weight: 600; }
     .filters { display: flex; flex-wrap: wrap; gap: 6px; }
     .filters button.active { background: #1f6feb; border-color: #388bfd; color: #fff; }
