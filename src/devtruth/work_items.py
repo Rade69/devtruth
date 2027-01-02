@@ -570,6 +570,7 @@ def _assess_risk(item: dict[str, Any], peers: list[int], cfg: ProjectConfig) -> 
         rank_text = f"larger than {smaller} of {len(peers)} tasks in the overview"
         if cfg.risk_files_threshold is None and len(peers) >= 5 and smaller >= int(0.8 * len(peers)):
             reasons.append(f"among the largest changes ({rank_text})")
+            rank_text = None  # said in the reason; a separate copy would repeat it
     return {
         "level": "high" if reasons else "normal",
         "files": n,
